@@ -21,15 +21,18 @@ pub struct Session {
     /// Connections opened from the login form, private to this session.
     pub manual: Vec<(String, ConnConfig)>,
     pub last_seen: Instant,
+    /// Message for the next page: (success, text).
+    pub flash: Option<(bool, String)>,
 }
 
 impl Session {
-    fn new() -> Session {
+    pub(crate) fn new() -> Session {
         Session {
             csrf: random_token(),
             authed: false,
             manual: Vec::new(),
             last_seen: Instant::now(),
+            flash: None,
         }
     }
 }
@@ -142,6 +145,7 @@ fn secure(mut resp: Response) -> Response {
         header::CONTENT_SECURITY_POLICY,
         HeaderValue::from_static(
             "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; \
+             connect-src 'self'; \
              form-action 'self'; frame-ancestors 'none'; base-uri 'none'",
         ),
     );

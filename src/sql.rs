@@ -1,5 +1,8 @@
-//! Pure SQL text builders. Values always go in as bind parameters; only
-//! identifiers (quoted here) and catalog type names are written into the text.
+//! Pure SQL text builders.
+//!
+//! Writes always take their values as bind parameters. The row grid's SELECT
+//! is shown to the user as SQL text, so there (and in exports, which are
+//! read-only) values are written as quoted literals.
 
 use crate::config::Engine;
 
@@ -18,6 +21,20 @@ pub fn qualified(engine: Engine, schema: &str, table: &str) -> String {
         quote_ident(engine, schema),
         quote_ident(engine, table)
     )
+}
+
+/// Quote a string literal. Backslashes are safe whatever the server's
+/// `standard_conforming_strings` or `NO_BACKSLASH_ESCAPES` setting is.
+pub fn quote_literal(engine: Engine, value: &str) -> String {
+    let quoted = value.replace('\'', "''");
+    if !value.contains('\\') {
+        return format!("'{quoted}'");
+    }
+    let escaped = quoted.replace('\\', "\\\\");
+    match engine {
+        Engine::Postgres => format!("E'{escaped}'"),
+        Engine::Mysql => format!("'{escaped}'"),
+    }
 }
 
 /// Expression that turns any column value into text.
@@ -40,8 +57,8 @@ pub fn escape_like(value: &str) -> String {
     out
 }
 
-/// A column that takes part in a write: its name and, for PostgreSQL, the
-/// type the text parameter is cast to (from `format_type`, so catalog-sourced).
+/// A column name and, for PostgreSQL, the type its text parameter is cast to
+/// (from `format_type`, so catalog-sourced).
 #[derive(Clone, Debug)]
 pub struct TypedCol {
     pub name: String,
@@ -68,138 +85,255 @@ impl Params {
             Engine::Mysql => "?".to_string(),
         }
     }
+}
 
-    /// A plain text placeholder.
-    fn text(&mut self) -> String {
-        self.value("")
+/// How a filter compares a column with its value.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Op {
+    Contains,
+    Eq,
+    Ne,
+    Lt,
+    Gt,
+    Null,
+    NotNull,
+}
+
+impl Op {
+    /// Operator, its URL key and its label.
+    pub const ALL: [(Op, &'static str, &'static str); 7] = [
+        (Op::Contains, "contains", "contains"),
+        (Op::Eq, "eq", "="),
+        (Op::Ne, "ne", "≠"),
+        (Op::Lt, "lt", "<"),
+        (Op::Gt, "gt", ">"),
+        (Op::Null, "null", "is NULL"),
+        (Op::NotNull, "notnull", "is not NULL"),
+    ];
+
+    pub fn parse(s: &str) -> Op {
+        Op::ALL
+            .iter()
+            .find(|(_, key, _)| *key == s)
+            .map_or(Op::Contains, |(op, _, _)| *op)
+    }
+
+    pub fn key(self) -> &'static str {
+        Op::ALL
+            .iter()
+            .find(|(op, _, _)| *op == self)
+            .map_or("contains", |(_, key, _)| key)
+    }
+
+    pub fn needs_value(self) -> bool {
+        !matches!(self, Op::Null | Op::NotNull)
     }
 }
 
+/// One filter condition. An empty column means "any column" and always
+/// compares with `contains`.
 #[derive(Clone, Debug, PartialEq)]
-pub enum Filter {
-    /// Match the text against one column.
-    Column(String),
-    /// Match the text against any column.
-    Any,
+pub struct Cond {
+    pub col: String,
+    pub op: Op,
+    pub value: String,
 }
 
-/// Parts of a row-grid query.
-pub struct Select<'a> {
-    pub engine: Engine,
-    pub schema: &'a str,
-    pub table: &'a str,
-    pub columns: &'a [String],
-    pub filter: Option<Filter>,
-    pub sort: Option<(&'a str, bool)>,
+/// What the row grid shows: filter, sort and page.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Grid {
+    pub conds: Vec<Cond>,
+    pub sort: Option<(String, bool)>,
+    /// 1-based.
+    pub page: u64,
+    /// None means all rows.
     pub limit: Option<u64>,
-    pub offset: u64,
 }
 
-/// WHERE clause for a filter, and how many times the filter value must be bound.
-fn where_filter(
-    engine: Engine,
-    columns: &[String],
-    filter: &Option<Filter>,
-    p: &mut Params,
-) -> (String, usize) {
-    let like = match engine {
-        Engine::Postgres => "ILIKE",
-        Engine::Mysql => "LIKE",
-    };
-    let targets: Vec<&String> = match filter {
-        None => return (String::new(), 0),
-        Some(Filter::Column(c)) => vec![c],
-        Some(Filter::Any) => columns.iter().collect(),
-    };
-    if targets.is_empty() {
-        return (String::new(), 0);
-    }
-    // PostgreSQL can reuse $1; MySQL needs one bound value per `?`.
-    let (parts, binds): (Vec<String>, usize) = match engine {
-        Engine::Postgres => {
-            let ph = p.text();
-            (
-                targets
-                    .iter()
-                    .map(|c| format!("{} {like} {ph}", as_text(engine, &quote_ident(engine, c))))
-                    .collect(),
-                1,
-            )
+/// Where filter values go: into the text, or into bind parameters.
+enum Sink {
+    Literal(Engine),
+    Bind(Params, Vec<Option<String>>),
+}
+
+impl Sink {
+    fn put(&mut self, value: String, cast: &str) -> String {
+        match self {
+            Sink::Literal(e) => quote_literal(*e, &value),
+            Sink::Bind(p, values) => {
+                values.push(Some(value));
+                p.value(cast)
+            }
         }
-        Engine::Mysql => (
-            targets
-                .iter()
-                .map(|c| {
-                    format!(
-                        "{} {like} {}",
-                        as_text(engine, &quote_ident(engine, c)),
-                        p.text()
-                    )
-                })
-                .collect(),
-            targets.len(),
-        ),
-    };
-    (format!(" WHERE ({})", parts.join(" OR ")), binds)
+    }
 }
 
-/// `SELECT` of all columns as text. Returns the SQL and how many times the
-/// filter value must be bound.
-pub fn select(s: &Select) -> (String, usize) {
-    let e = s.engine;
-    let cols: Vec<String> = s
-        .columns
+/// One generator for both the visible query and the writes, so "delete all
+/// matching rows" uses the same conditions as the grid the user sees.
+fn where_clause(engine: Engine, columns: &[TypedCol], conds: &[Cond], sink: &mut Sink) -> String {
+    let contains = |col: &str, value: &str, sink: &mut Sink| {
+        format!(
+            "{} {} {}",
+            as_text(engine, &quote_ident(engine, col)),
+            match engine {
+                Engine::Postgres => "ILIKE",
+                Engine::Mysql => "LIKE",
+            },
+            sink.put(format!("%{}%", escape_like(value)), "")
+        )
+    };
+    let parts: Vec<String> = conds
         .iter()
         .map(|c| {
-            let q = quote_ident(e, c);
-            format!("{} AS {}", as_text(e, &q), q)
+            if c.col.is_empty() {
+                let any: Vec<String> = columns
+                    .iter()
+                    .map(|k| contains(&k.name, &c.value, sink))
+                    .collect();
+                return format!("({})", any.join(" OR "));
+            }
+            let col = quote_ident(engine, &c.col);
+            let sign = match c.op {
+                Op::Contains => return contains(&c.col, &c.value, sink),
+                Op::Null => return format!("{col} IS NULL"),
+                Op::NotNull => return format!("{col} IS NOT NULL"),
+                Op::Eq => "=",
+                Op::Ne => "<>",
+                Op::Lt => "<",
+                Op::Gt => ">",
+            };
+            let cast = columns
+                .iter()
+                .find(|k| k.name == c.col)
+                .map_or("", |k| k.cast.as_str());
+            format!("{col} {sign} {}", sink.put(c.value.clone(), cast))
         })
         .collect();
-    let mut p = Params::new(e);
-    let (filter, binds) = where_filter(e, s.columns, &s.filter, &mut p);
-    let mut sql = format!(
-        "SELECT {} FROM {}{}",
-        if cols.is_empty() {
-            "*".to_string()
-        } else {
-            cols.join(", ")
-        },
-        qualified(e, s.schema, s.table),
-        filter
-    );
-    if let Some((col, desc)) = s.sort {
-        // Qualify the column: a bare name would sort by the text alias.
-        sql.push_str(&format!(
-            " ORDER BY {}.{} {}",
-            qualified(e, s.schema, s.table),
-            quote_ident(e, col),
-            if desc { "DESC" } else { "ASC" }
-        ));
+    if parts.is_empty() {
+        String::new()
+    } else {
+        format!("WHERE {}", parts.join(" AND "))
     }
-    if let Some(limit) = s.limit {
-        sql.push_str(&format!(" LIMIT {limit} OFFSET {}", s.offset));
-    }
-    (sql, binds)
 }
 
-/// `SELECT COUNT(*)` with the same filter as [`select`].
+/// The query behind the row grid, as readable SQL for the editor.
+pub fn grid_select(
+    engine: Engine,
+    schema: &str,
+    table: &str,
+    columns: &[TypedCol],
+    pk: &[String],
+    g: &Grid,
+) -> String {
+    let mut lines = vec![format!(
+        "SELECT * FROM {}",
+        qualified(engine, schema, table)
+    )];
+    let filter = where_clause(engine, columns, &g.conds, &mut Sink::Literal(engine));
+    if !filter.is_empty() {
+        lines.push(filter);
+    }
+    // The primary key comes last as a tie-breaker, so pages never overlap.
+    let mut order = Vec::new();
+    if let Some((col, desc)) = &g.sort {
+        order.push(format!(
+            "{}{}",
+            quote_ident(engine, col),
+            if *desc { " DESC" } else { "" }
+        ));
+    }
+    for k in pk {
+        if g.sort.as_ref().is_none_or(|(c, _)| c != k) {
+            order.push(quote_ident(engine, k));
+        }
+    }
+    if !order.is_empty() {
+        lines.push(format!("ORDER BY {}", order.join(", ")));
+    }
+    if let Some(limit) = g.limit {
+        let offset = g.page.saturating_sub(1).saturating_mul(limit);
+        lines.push(if offset > 0 {
+            format!("LIMIT {limit} OFFSET {offset}")
+        } else {
+            format!("LIMIT {limit}")
+        });
+    }
+    lines.join("\n")
+}
+
+/// A statement with the grid's filter and its bind values.
+fn filtered(
+    engine: Engine,
+    head: String,
+    columns: &[TypedCol],
+    conds: &[Cond],
+) -> (String, Vec<Option<String>>) {
+    let mut sink = Sink::Bind(Params::new(engine), Vec::new());
+    let filter = where_clause(engine, columns, conds, &mut sink);
+    let values = match sink {
+        Sink::Bind(_, v) => v,
+        Sink::Literal(_) => vec![],
+    };
+    (format!("{head} {filter}").trim_end().to_string(), values)
+}
+
+/// `SELECT COUNT(*)` with the grid's filter.
 pub fn count(
     engine: Engine,
     schema: &str,
     table: &str,
-    columns: &[String],
-    filter: &Option<Filter>,
-) -> (String, usize) {
-    let mut p = Params::new(engine);
-    let (w, binds) = where_filter(engine, columns, filter, &mut p);
-    (
-        format!(
-            "SELECT {} FROM {}{}",
-            as_text(engine, "COUNT(*)"),
-            qualified(engine, schema, table),
-            w
-        ),
-        binds,
+    columns: &[TypedCol],
+    conds: &[Cond],
+) -> (String, Vec<Option<String>>) {
+    let head = format!(
+        "SELECT {} FROM {}",
+        as_text(engine, "COUNT(*)"),
+        qualified(engine, schema, table)
+    );
+    filtered(engine, head, columns, conds)
+}
+
+/// Delete every row the grid's filter matches.
+pub fn delete_matching(
+    engine: Engine,
+    schema: &str,
+    table: &str,
+    columns: &[TypedCol],
+    conds: &[Cond],
+) -> (String, Vec<Option<String>>) {
+    let head = format!("DELETE FROM {}", qualified(engine, schema, table));
+    filtered(engine, head, columns, conds)
+}
+
+/// Rows by primary key, as SQL text (for reading and exporting).
+pub fn select_rows(
+    engine: Engine,
+    schema: &str,
+    table: &str,
+    pk: &[String],
+    rows: &[Vec<String>],
+) -> String {
+    let col = |c: &String| quote_ident(engine, c);
+    let filter = if let [only] = pk {
+        let list: Vec<String> = rows.iter().map(|r| quote_literal(engine, &r[0])).collect();
+        format!("{} IN ({})", col(only), list.join(", "))
+    } else {
+        rows.iter()
+            .map(|r| {
+                let parts: Vec<String> = pk
+                    .iter()
+                    .zip(r)
+                    .map(|(k, v)| format!("{} = {}", col(k), quote_literal(engine, v)))
+                    .collect();
+                format!("({})", parts.join(" AND "))
+            })
+            .collect::<Vec<_>>()
+            .join(" OR ")
+    };
+    format!(
+        "SELECT * FROM {} WHERE {filter} ORDER BY {}",
+        qualified(engine, schema, table),
+        pk.iter().map(col).collect::<Vec<_>>().join(", ")
     )
 }
 
@@ -208,30 +342,6 @@ fn pk_where(engine: Engine, pk: &[TypedCol], p: &mut Params) -> String {
         .map(|c| format!("{} = {}", quote_ident(engine, &c.name), p.value(&c.cast)))
         .collect::<Vec<_>>()
         .join(" AND ")
-}
-
-/// One row by primary key, all columns as text. Binds: the pk values.
-pub fn select_one(
-    engine: Engine,
-    schema: &str,
-    table: &str,
-    columns: &[String],
-    pk: &[TypedCol],
-) -> String {
-    let cols: Vec<String> = columns
-        .iter()
-        .map(|c| {
-            let q = quote_ident(engine, c);
-            format!("{} AS {}", as_text(engine, &q), q)
-        })
-        .collect();
-    let mut p = Params::new(engine);
-    format!(
-        "SELECT {} FROM {} WHERE {}",
-        cols.join(", "),
-        qualified(engine, schema, table),
-        pk_where(engine, pk, &mut p)
-    )
 }
 
 /// Binds: the new values in `set` order, then the pk values.
@@ -274,7 +384,7 @@ pub fn insert(engine: Engine, schema: &str, table: &str, cols: &[TypedCol]) -> S
     )
 }
 
-/// Binds: the pk values.
+/// Delete one row. Binds: the pk values.
 pub fn delete(engine: Engine, schema: &str, table: &str, pk: &[TypedCol]) -> String {
     let mut p = Params::new(engine);
     format!(
@@ -296,13 +406,19 @@ mod tests {
         }
     }
 
+    fn cond(col: &str, op: Op, value: &str) -> Cond {
+        Cond {
+            col: col.into(),
+            op,
+            value: value.into(),
+        }
+    }
+
     #[test]
     fn quotes_identifiers() {
-        assert_eq!(quote_ident(Postgres, "users"), "\"users\"");
         assert_eq!(quote_ident(Postgres, "we\"ird"), "\"we\"\"ird\"");
-        assert_eq!(quote_ident(Mysql, "users"), "`users`");
         assert_eq!(quote_ident(Mysql, "we`ird"), "`we``ird`");
-        // other engine's quote char passes through untouched
+        // the other engine's quote character passes through untouched
         assert_eq!(quote_ident(Mysql, "a\"b"), "`a\"b`");
         assert_eq!(quote_ident(Postgres, "a`b"), "\"a`b\"");
         assert_eq!(qualified(Postgres, "public", "t"), "\"public\".\"t\"");
@@ -310,11 +426,17 @@ mod tests {
 
     #[test]
     fn injection_attempt_stays_inside_quotes() {
-        let evil = "x\"; DROP TABLE users; --";
-        let q = quote_ident(Postgres, evil);
-        assert_eq!(q, "\"x\"\"; DROP TABLE users; --\"");
-        let evil = "x`; DROP TABLE users; --";
-        assert_eq!(quote_ident(Mysql, evil), "`x``; DROP TABLE users; --`");
+        assert_eq!(
+            quote_ident(Postgres, "x\"; DROP TABLE users; --"),
+            "\"x\"\"; DROP TABLE users; --\""
+        );
+        assert_eq!(
+            quote_ident(Mysql, "x`; DROP TABLE users; --"),
+            "`x``; DROP TABLE users; --`"
+        );
+        assert_eq!(quote_literal(Postgres, "O'Neil"), "'O''Neil'");
+        assert_eq!(quote_literal(Postgres, r"a\' OR 1=1"), r"E'a\\'' OR 1=1'");
+        assert_eq!(quote_literal(Mysql, r"a\' OR 1=1"), r"'a\\'' OR 1=1'");
     }
 
     #[test]
@@ -323,62 +445,89 @@ mod tests {
     }
 
     #[test]
-    fn builds_select_postgres() {
-        let cols = vec!["id".to_string(), "name".to_string()];
-        let (sql, binds) = select(&Select {
-            engine: Postgres,
-            schema: "public",
-            table: "t",
-            columns: &cols,
-            filter: Some(Filter::Any),
-            sort: Some(("name", true)),
+    fn builds_the_visible_grid_query() {
+        let cols = [tc("id", "integer"), tc("name", "text")];
+        let pk = ["id".to_string()];
+        let mut g = Grid {
+            page: 1,
             limit: Some(50),
-            offset: 100,
-        });
+            ..Grid::default()
+        };
         assert_eq!(
-            sql,
-            "SELECT CAST(\"id\" AS text) AS \"id\", CAST(\"name\" AS text) AS \"name\" \
-             FROM \"public\".\"t\" WHERE (CAST(\"id\" AS text) ILIKE $1 OR CAST(\"name\" AS text) ILIKE $1) \
-             ORDER BY \"public\".\"t\".\"name\" DESC LIMIT 50 OFFSET 100"
+            grid_select(Postgres, "public", "orders", &cols, &pk, &g),
+            r#"SELECT * FROM "public"."orders"
+ORDER BY "id"
+LIMIT 50"#
         );
-        assert_eq!(binds, 1);
+        g.page = 3;
+        g.sort = Some(("name".into(), true));
+        g.conds = vec![
+            cond("id", Op::Gt, "5"),
+            cond("", Op::Contains, "50%"),
+            cond("name", Op::NotNull, ""),
+        ];
+        assert_eq!(
+            grid_select(Postgres, "public", "orders", &cols, &pk, &g),
+            r#"SELECT * FROM "public"."orders"
+WHERE "id" > '5' AND (CAST("id" AS text) ILIKE E'%50\\%%' OR CAST("name" AS text) ILIKE E'%50\\%%') AND "name" IS NOT NULL
+ORDER BY "name" DESC, "id"
+LIMIT 50 OFFSET 100"#
+        );
+        assert_eq!(
+            grid_select(Mysql, "app", "v", &cols, &[], &Grid::default()),
+            "SELECT * FROM `app`.`v`"
+        );
     }
 
     #[test]
-    fn builds_select_mysql() {
-        let cols = vec!["id".to_string(), "name".to_string()];
-        let (sql, binds) = select(&Select {
-            engine: Mysql,
-            schema: "app",
-            table: "t",
-            columns: &cols,
-            filter: Some(Filter::Any),
-            sort: None,
-            limit: Some(10),
-            offset: 0,
-        });
+    fn binds_filter_values_for_writes() {
+        let cols = [tc("id", "integer"), tc("name", "text")];
+        let conds = [cond("id", Op::Eq, "5"), cond("name", Op::Contains, "x")];
         assert_eq!(
-            sql,
-            "SELECT CAST(`id` AS CHAR) AS `id`, CAST(`name` AS CHAR) AS `name` FROM `app`.`t` \
-             WHERE (CAST(`id` AS CHAR) LIKE ? OR CAST(`name` AS CHAR) LIKE ?) LIMIT 10 OFFSET 0"
+            delete_matching(Postgres, "s", "t", &cols, &conds),
+            (
+                r#"DELETE FROM "s"."t" WHERE "id" = CAST($1 AS integer) AND CAST("name" AS text) ILIKE $2"#
+                    .into(),
+                vec![Some("5".into()), Some("%x%".into())]
+            )
         );
-        assert_eq!(binds, 2);
-        let (sql, binds) = count(
-            Mysql,
-            "app",
-            "t",
-            &cols,
-            &Some(Filter::Column("name".into())),
-        );
+        let cols = [tc("id", ""), tc("name", "")];
         assert_eq!(
-            sql,
-            "SELECT CAST(COUNT(*) AS CHAR) FROM `app`.`t` WHERE (CAST(`name` AS CHAR) LIKE ?)"
+            count(Mysql, "s", "t", &cols, &[cond("", Op::Contains, "x")]),
+            (
+                "SELECT CAST(COUNT(*) AS CHAR) FROM `s`.`t` WHERE (CAST(`id` AS CHAR) LIKE ? OR CAST(`name` AS CHAR) LIKE ?)"
+                    .into(),
+                vec![Some("%x%".into()), Some("%x%".into())]
+            )
         );
-        assert_eq!(binds, 1);
     }
 
     #[test]
-    fn builds_writes_postgres() {
+    fn selects_rows_by_key() {
+        assert_eq!(
+            select_rows(
+                Mysql,
+                "s",
+                "t",
+                &["id".into()],
+                &[vec!["1".into()], vec!["2".into()]]
+            ),
+            "SELECT * FROM `s`.`t` WHERE `id` IN ('1', '2') ORDER BY `id`"
+        );
+        assert_eq!(
+            select_rows(
+                Postgres,
+                "s",
+                "t",
+                &["a".into(), "b".into()],
+                &[vec!["1".into(), "x'".into()]]
+            ),
+            r#"SELECT * FROM "s"."t" WHERE ("a" = '1' AND "b" = 'x''') ORDER BY "a", "b""#
+        );
+    }
+
+    #[test]
+    fn builds_writes() {
         let pk = [tc("id", "integer")];
         assert_eq!(
             update(
@@ -388,29 +537,20 @@ mod tests {
                 &[tc("name", "text"), tc("at", "timestamp with time zone")],
                 &pk
             ),
-            "UPDATE \"s\".\"t\" SET \"name\" = CAST($1 AS text), \"at\" = CAST($2 AS timestamp with time zone) \
-             WHERE \"id\" = CAST($3 AS integer)"
+            r#"UPDATE "s"."t" SET "name" = CAST($1 AS text), "at" = CAST($2 AS timestamp with time zone) WHERE "id" = CAST($3 AS integer)"#
         );
         assert_eq!(
             insert(Postgres, "s", "t", &[tc("name", "text")]),
-            "INSERT INTO \"s\".\"t\" (\"name\") VALUES (CAST($1 AS text))"
+            r#"INSERT INTO "s"."t" ("name") VALUES (CAST($1 AS text))"#
         );
         assert_eq!(
             insert(Postgres, "s", "t", &[]),
-            "INSERT INTO \"s\".\"t\" DEFAULT VALUES"
+            r#"INSERT INTO "s"."t" DEFAULT VALUES"#
         );
         assert_eq!(
             delete(Postgres, "s", "t", &[tc("a", "integer"), tc("b", "uuid")]),
-            "DELETE FROM \"s\".\"t\" WHERE \"a\" = CAST($1 AS integer) AND \"b\" = CAST($2 AS uuid)"
+            r#"DELETE FROM "s"."t" WHERE "a" = CAST($1 AS integer) AND "b" = CAST($2 AS uuid)"#
         );
-        assert_eq!(
-            select_one(Postgres, "s", "t", &["id".into()], &pk),
-            "SELECT CAST(\"id\" AS text) AS \"id\" FROM \"s\".\"t\" WHERE \"id\" = CAST($1 AS integer)"
-        );
-    }
-
-    #[test]
-    fn builds_writes_mysql() {
         let pk = [tc("id", "")];
         assert_eq!(
             update(Mysql, "s", "t", &[tc("name", "")], &pk),

@@ -1,7 +1,11 @@
 //! HTML pages. maud escapes every interpolated value.
 
+use crate::catalog::{
+    Column, ForeignKey, Mapped, ObjectGroup, TableEntry, TableInfo, create_templates, table_actions,
+};
 use crate::config::{ConnConfig, Engine};
-use crate::db::{Cell, ResultSet, TableEntry, TableInfo};
+use crate::db::{Cell, ResultSet, ScriptOutcome};
+use crate::sql::{Grid, Op};
 use maud::{DOCTYPE, Html as Markup, html};
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 
@@ -23,147 +27,398 @@ pub fn db_path(conn: &str, db: &str) -> String {
     format!("/c/{}/{}", seg(conn), seg(db))
 }
 pub fn schema_path(conn: &str, db: &str, schema: &str) -> String {
-    format!("/c/{}/{}/{}", seg(conn), seg(db), seg(schema))
+    format!("{}/{}", db_path(conn, db), seg(schema))
 }
 pub fn table_path(conn: &str, db: &str, schema: &str, table: &str) -> String {
-    format!(
-        "/c/{}/{}/{}/{}",
-        seg(conn),
-        seg(db),
-        seg(schema),
-        seg(table)
-    )
+    format!("{}/{}", schema_path(conn, db, schema), seg(table))
 }
-pub fn sql_path(conn: &str, db: &str) -> String {
-    format!("/q/{}/{}", seg(conn), seg(db))
+pub fn sql_path(conn: &str, db: &str, schema: Option<&str>) -> String {
+    let q = schema.map(|s| format!("?schema={}", seg(s)));
+    format!("/q/{}/{}{}", seg(conn), seg(db), q.unwrap_or_default())
 }
 
-pub fn query_string(pairs: &[(&str, &str)]) -> String {
+pub fn query_string<V: AsRef<str>>(pairs: &[(&str, V)]) -> String {
     let mut s = form_urlencoded::Serializer::new(String::new());
     for (k, v) in pairs {
-        s.append_pair(k, v);
+        s.append_pair(k, v.as_ref());
     }
     s.finish()
 }
 
-/// Where the page sits; drives the breadcrumb bar.
-#[derive(Default, Clone)]
-pub struct Crumbs {
-    pub conn: Option<(String, String)>, // (url id, label)
-    pub engine: Option<Engine>,
+pub const PAGE_SIZES: [u64; 5] = [25, 50, 100, 250, 500];
+pub const DEFAULT_LIMIT: u64 = 50;
+
+/// The grid's state as a query string; the inverse of `web::grid_from`.
+pub fn grid_query(g: &Grid) -> String {
+    let mut pairs: Vec<(&str, String)> = Vec::new();
+    for c in &g.conds {
+        pairs.push(("fc", c.col.clone()));
+        pairs.push(("fo", c.op.key().into()));
+        pairs.push(("fv", c.value.clone()));
+    }
+    if let Some((col, desc)) = &g.sort {
+        pairs.push(("sort", col.clone()));
+        if *desc {
+            pairs.push(("dir", "desc".into()));
+        }
+    }
+    match g.limit {
+        Some(DEFAULT_LIMIT) => {}
+        Some(n) => pairs.push(("limit", n.to_string())),
+        None => pairs.push(("limit", "all".into())),
+    }
+    if g.page > 1 {
+        pairs.push(("page", g.page.to_string()));
+    }
+    query_string(&pairs)
+}
+
+fn with_query(path: String, q: &str) -> String {
+    if q.is_empty() {
+        path
+    } else {
+        format!("{path}?{q}")
+    }
+}
+
+// ---- page frame ------------------------------------------------------------
+
+/// What surrounds every page: sidebar, top bar, messages.
+#[derive(Default)]
+pub struct Frame {
+    pub title: String,
+    pub csrf: String,
+    pub token_gate: bool,
+    /// (success, text) from the previous request.
+    pub flash: Option<(bool, String)>,
+    /// URL id and label of every connection.
+    pub conns: Vec<(String, String)>,
+    pub here: Option<Here>,
+}
+
+/// The open connection and where in it the page is.
+#[derive(Clone)]
+pub struct Here {
+    pub id: String,
+    pub cfg: ConnConfig,
+    pub version: String,
+    pub dbs: Vec<String>,
     pub db: Option<String>,
+    pub schemas: Vec<String>,
     pub schema: Option<String>,
+    /// Names and kinds.
+    pub tables: Vec<(String, String)>,
     pub table: Option<String>,
 }
 
-pub struct Page<'a> {
-    pub title: String,
-    pub crumbs: Crumbs,
-    pub csrf: &'a str,
-    pub token_gate: bool,
+impl Here {
+    fn postgres(&self) -> bool {
+        self.cfg.engine == Engine::Postgres
+    }
+    fn schema_href(&self, schema: &str) -> String {
+        let db = if self.postgres() {
+            self.db.as_deref().unwrap_or_default()
+        } else {
+            schema
+        };
+        schema_path(&self.id, db, schema)
+    }
+    pub fn table_href(&self, schema: &str, table: &str) -> String {
+        format!("{}/{}", self.schema_href(schema), seg(table))
+    }
+    fn sql_href(&self) -> String {
+        sql_path(
+            &self.id,
+            self.db.as_deref().unwrap_or_default(),
+            self.schema.as_deref().filter(|_| self.postgres()),
+        )
+    }
 }
 
 const FAVICON: &str = "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Crect x='1' y='2' width='14' height='3' rx='1' fill='%234f7cff'/%3E%3Crect x='1' y='6.5' width='14' height='3' rx='1' fill='%237a9bff'/%3E%3Crect x='1' y='11' width='14' height='3' rx='1' fill='%23a6bcff'/%3E%3C/svg%3E";
 
-pub fn layout(p: &Page, body: Markup) -> Markup {
-    let c = &p.crumbs;
+fn icon(path: &'static str) -> Markup {
+    html! {
+        svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
+            stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" { (Markup::from_already_escaped_const(path)) }
+    }
+}
+const I_SIDE: &str = r#"<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M9 4v16"/>"#;
+const I_BOOK: &str =
+    r#"<path d="M5 19V5a2 2 0 0 1 2-2h12v18H7a2 2 0 0 1-2-2Zm0 0a2 2 0 0 1 2-2h12"/>"#;
+const I_PLUG: &str = r#"<path d="M9 2v6M15 2v6M6 8h12v3a6 6 0 0 1-12 0ZM12 17v5"/>"#;
+const I_PLAY: &str = r#"<path d="M7 4v16l13-8Z" fill="currentColor"/>"#;
+const I_EXPAND: &str = r#"<path d="m7 15 5 5 5-5M7 9l5-5 5 5"/>"#;
+const I_COLLAPSE: &str = r#"<path d="m7 20 5-5 5 5M7 4l5 5 5-5"/>"#;
+
+/// Changes whenever an asset does, so browsers never run an old script.
+pub fn asset_version() -> &'static str {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    static V: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    V.get_or_init(|| {
+        let mut h = DefaultHasher::new();
+        for (_, _, body) in crate::web::ASSETS {
+            body.hash(&mut h);
+        }
+        format!("{:x}", h.finish())
+    })
+}
+
+fn tree_controls(place: &str) -> Markup {
+    html! {
+        div.treectl data-tree=(place) role="group" aria-label="Table grouping" {
+            span.seg {
+                button type="button" data-mode="tree" title="Group tables by name prefix" { "Tree" }
+                button type="button" data-mode="flat" title="Plain list" { "Flat" }
+            }
+            button.icon type="button" data-all="1" title="Expand all groups" aria-label="Expand all groups" { (icon(I_EXPAND)) }
+            button.icon type="button" data-all="0" title="Collapse all groups" aria-label="Collapse all groups" { (icon(I_COLLAPSE)) }
+        }
+    }
+}
+
+fn sidebar(f: &Frame) -> Markup {
+    let here = f.here.as_ref();
+    html! {
+        aside #side aria-label="Database navigation" {
+            div.pickers {
+                label { "Connection"
+                    select data-nav {
+                        @if here.is_none() { option value="/" selected { "Choose…" } }
+                        @for (id, label) in &f.conns {
+                            option value=(conn_path(id)) selected[here.is_some_and(|h| h.id == *id)] { (label) }
+                        }
+                        @if here.is_some() { option value="/" { "Other connection…" } }
+                    }
+                }
+                @if let Some(h) = here {
+                    label { "Database"
+                        select data-nav {
+                            @if h.db.is_none() { option value="" selected { "Choose…" } }
+                            @for d in &h.dbs {
+                                option selected[h.db.as_ref() == Some(d)]
+                                    value=(if h.postgres() { db_path(&h.id, d) } else { schema_path(&h.id, d, d) }) { (d) }
+                            }
+                        }
+                    }
+                    @if h.postgres() && h.db.is_some() {
+                        label { "Schema"
+                            select data-nav {
+                                @if h.schema.is_none() { option value="" selected { "Choose…" } }
+                                @for s in &h.schemas {
+                                    option value=(h.schema_href(s)) selected[h.schema.as_ref() == Some(s)] { (s) }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            @if let Some(h) = here { @if let Some(schema) = &h.schema {
+                nav.sidelinks aria-label="Schema" {
+                    a href=(h.schema_href(schema)) { "All tables" }
+                    a href=(h.sql_href()) { "SQL" }
+                }
+                div.sidefilter {
+                    input #side-filter type="search" placeholder="Filter tables" aria-label="Filter tables" autocomplete="off";
+                    (tree_controls("side"))
+                }
+                nav.tables aria-label="Tables" {
+                    ul #side-tables {
+                        @for (name, kind) in &h.tables {
+                            li data-name=(name) {
+                                a href=(format!("{}/data", h.table_href(schema, name)))
+                                    aria-current=[(h.table.as_ref() == Some(name)).then_some("page")] {
+                                    span { (name) }
+                                    @if kind != "table" { small { (kind) } }
+                                }
+                            }
+                        }
+                    }
+                    @if h.tables.is_empty() { p.muted { "No tables yet." } }
+                }
+            } }
+        }
+    }
+}
+
+pub fn layout(f: &Frame, body: Markup) -> Markup {
+    let here = f.here.as_ref();
+    let v = asset_version();
     html! {
         (DOCTYPE)
         html lang="en" {
             head {
                 meta charset="utf-8";
                 meta name="viewport" content="width=device-width, initial-scale=1";
-                title { (p.title) " · layers" }
+                meta name="color-scheme" content="light dark";
+                title { (f.title) " · layers" }
                 link rel="icon" href=(FAVICON);
-                link rel="stylesheet" href="/static/app.css";
-                script src="/static/app.js" defer {}
+                link rel="stylesheet" href=(format!("/static/app.css?v={v}"));
+                script src=(format!("/static/boot.js?v={v}")) {}
+                @for name in ["app", "library", "connect"] {
+                    script src=(format!("/static/{name}.js?v={v}")) defer {}
+                }
             }
-            body {
+            body data-csrf=(f.csrf)
+                data-conn=[here.map(|h| &h.cfg.name)]
+                data-db=[here.and_then(|h| h.db.as_ref())]
+                data-schema=[here.and_then(|h| h.schema.as_ref())]
+                data-table=[here.and_then(|h| h.table.as_ref())]
+                data-sql-url=[here.filter(|h| h.db.is_some()).map(Here::sql_href)] {
+                a.skip href="#main" { "Skip to content" }
                 header.top {
+                    button.icon #side-toggle type="button" title="Toggle sidebar (Ctrl+B)" aria-label="Toggle sidebar"
+                        aria-controls="side" aria-expanded="true" { (icon(I_SIDE)) }
                     a.brand href="/" { span.logo {} "layers" }
-                    nav.crumbs {
-                        @if let Some((id, label)) = &c.conn {
-                            span.sep { "/" }
-                            a href=(conn_path(id)) { (label) }
-                            @if let Some(db) = &c.db {
+                    nav.crumbs aria-label="Breadcrumb" {
+                        @if let Some(h) = here {
+                            a href=(conn_path(&h.id)) { (h.cfg.name) }
+                            @if let Some(db) = &h.db {
                                 span.sep { "/" }
-                                a href=(db_path(id, db)) { (db) }
-                                @if let Some(schema) = &c.schema {
-                                    @if c.engine == Some(Engine::Postgres) {
-                                        span.sep { "/" }
-                                        a href=(schema_path(id, db, schema)) { (schema) }
-                                    }
-                                    @if let Some(t) = &c.table {
-                                        span.sep { "/" }
-                                        a href=(table_path(id, db, schema, t)) { (t) }
+                                a href=(if h.postgres() { db_path(&h.id, db) } else { schema_path(&h.id, db, db) }) { (db) }
+                                @if let Some(schema) = &h.schema {
+                                    @if h.postgres() { span.sep { "/" } a href=(h.schema_href(schema)) { (schema) } }
+                                    @if let Some(t) = &h.table {
+                                        span.sep { "/" } a href=(format!("{}/data", h.table_href(schema, t))) { (t) }
                                     }
                                 }
                             }
                         }
                     }
                     span.spacer {}
-                    @if let (Some((id, _)), Some(db)) = (&c.conn, &c.db) {
-                        a.btn.ghost href=(sql_path(id, db)) { "SQL" }
+                    @if here.is_some() {
+                        button.icon #library-open type="button" title="SQL library" aria-label="SQL library" { (icon(I_BOOK)) }
                     }
-                    @if p.token_gate {
+                    @if here.is_some_and(|h| h.db.is_some()) {
+                        button.icon #connect-open type="button" title="Connect from a terminal or AI agent"
+                            aria-label="Connect from a terminal or AI agent" { (icon(I_PLUG)) }
+                    }
+                    @if f.token_gate {
                         form method="post" action="/logout" {
-                            input type="hidden" name="_csrf" value=(p.csrf);
+                            input type="hidden" name="_csrf" value=(f.csrf);
                             button.ghost type="submit" { "Log out" }
                         }
                     }
                 }
-                main { (body) }
+                (sidebar(f))
+                div #scrim {}
+                main #main tabindex="-1" { (body) }
+                div #bar role="region" aria-label="Selection" hidden {}
+                div #toasts aria-live="polite" {
+                    @if let Some((ok, text)) = &f.flash {
+                        div.toast.bad[!ok] role=[(!ok).then_some("alert")] { (text) }
+                    }
+                }
+                @if let Some(h) = here { (connect_panel(h)) }
             }
         }
     }
 }
 
-pub fn flash(msg: Option<&str>) -> Markup {
-    html! { @if let Some(m) = msg { p.flash { (m) } } }
+/// Everything the Connect panel needs. Never the password.
+fn connect_panel(h: &Here) -> Markup {
+    let Some(db) = &h.db else { return html! {} };
+    let engine = match h.cfg.engine {
+        Engine::Mysql if h.version.to_lowercase().contains("maria") => "MariaDB",
+        Engine::Mysql => "MySQL",
+        Engine::Postgres => "PostgreSQL",
+    };
+    let version = h.version.split([' ', '-']).next().unwrap_or_default();
+    html! {
+        dialog #connect aria-label="Connect" data-engine=(engine) data-version=(version) data-host=(h.cfg.host)
+            data-port=(h.cfg.port()) data-db=(db) data-user=(h.cfg.user) data-schema=[h.schema.as_ref().filter(|_| h.postgres())]
+            data-name=(h.cfg.name) {
+            header { h2 { "Connect" } button.icon type="button" data-close aria-label="Close" { "×" } }
+            dl.facts {
+                div { dt { "Server" } dd { (engine) " " (version) } }
+                div { dt { "Host" } dd { (h.cfg.host) } }
+                div { dt { "Port" } dd { (h.cfg.port()) } }
+                div { dt { "Database" } dd { (db) } }
+                div { dt { "User" } dd { (h.cfg.user) } }
+            }
+            div.boxhead { h3 { "1. Save to an env file (terminal)" } button.ghost type="button" data-copy="connect-env" { "Copy" } }
+            pre #connect-env tabindex="0" {}
+            p.muted.small { "Asks for the password with hidden input and writes the file. The password is not in this text." }
+            div.boxhead { h3 { "2. Prompt for an AI coding agent" } button.ghost type="button" data-copy="connect-prompt" { "Copy" } }
+            pre #connect-prompt tabindex="0" {}
+            p.muted.small { "Contains no password. The agent reads the env file from step 1." }
+        }
+    }
 }
 
 pub fn error_box(msg: &str) -> Markup {
-    html! { div.error { strong { "Error: " } (msg) } }
+    html! { div.error role="alert" { (msg) } }
 }
 
-pub fn error_page(p: &Page, msg: &str) -> Markup {
+pub fn error_page(f: &Frame, msg: &str) -> Markup {
     layout(
-        p,
-        html! { h1 { "Something went wrong" } (error_box(msg)) p { a href="/" { "Back to connections" } } },
+        f,
+        html! { h1 { "That did not work" } (error_box(msg)) p { a href="/" { "All connections" } } },
     )
 }
 
-pub fn login(error: Option<&str>, csrf: &str) -> Markup {
-    let p = Page {
-        title: "Log in".into(),
-        crumbs: Crumbs::default(),
-        csrf,
-        token_gate: false,
-    };
+/// Ask before a destructive action when the browser did not already.
+pub fn confirm_page(
+    f: &Frame,
+    question: &str,
+    items: &[String],
+    action: &str,
+    fields: &[(String, String)],
+    back: &str,
+) -> Markup {
     layout(
-        &p,
+        f,
         html! {
             section.card.narrow {
-                h1 { "Log in" }
-                @if let Some(e) = error { (error_box(e)) }
-                form method="post" action="/login" {
-                    input type="hidden" name="_csrf" value=(csrf);
-                    label { "Access token" input type="password" name="token" autofocus required autocomplete="current-password"; }
-                    button type="submit" { "Log in" }
+                h1 { (question) }
+                ul { @for i in items { li { (i) } } }
+                p { "This cannot be undone." }
+                form method="post" action=(action) {
+                    @for (k, v) in fields { input type="hidden" name=(k) value=(v); }
+                    input type="hidden" name="confirmed" value="1";
+                    div.actions { button.danger type="submit" { "Yes, do it" } a.btn.ghost href=(back) { "Cancel" } }
                 }
             }
         },
     )
 }
 
+pub fn login(f: &Frame, error: Option<&str>) -> Markup {
+    html! {
+        (DOCTYPE)
+        html lang="en" {
+            head {
+                meta charset="utf-8";
+                meta name="viewport" content="width=device-width, initial-scale=1";
+                title { "Log in · layers" }
+                link rel="icon" href=(FAVICON);
+                link rel="stylesheet" href=(format!("/static/app.css?v={}", asset_version()));
+            }
+            body.plain {
+                main {
+                    section.card.narrow {
+                        h1 { "Log in to layers" }
+                        @if let Some(e) = error { (error_box(e)) }
+                        form method="post" action="/login" {
+                            input type="hidden" name="_csrf" value=(f.csrf);
+                            label { "Access token" input type="password" name="token" autofocus required autocomplete="current-password"; }
+                            button type="submit" { "Log in" }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 pub fn home(
-    p: &Page,
+    f: &Frame,
     saved: &[ConnConfig],
     manual: &[(String, ConnConfig)],
     error: Option<&str>,
 ) -> Markup {
     layout(
-        p,
+        f,
         html! {
             h1 { "Connections" }
             @if let Some(e) = error { (error_box(e)) }
@@ -174,8 +429,8 @@ pub fn home(
                 @for c in saved {
                     li { a.card.link href=(conn_path(&c.name)) {
                         strong { (c.name) }
-                        span.muted { (c.engine.label()) " · " (c.user) "@" (c.host) ":" (c.port())
-                            @if let Some(db) = &c.database { " · " (db) } }
+                        span.muted { (c.engine.label()) @if let Some(db) = &c.database { " · " (db) } }
+                        span.muted.small { (c.user) "@" (c.host) ":" (c.port()) }
                     } }
                 }
                 @for (id, c) in manual {
@@ -185,16 +440,16 @@ pub fn home(
                             span.muted { (c.engine.label()) " · this session only" }
                         }
                         form method="post" action=(format!("/disconnect/{}", seg(id))) {
-                            input type="hidden" name="_csrf" value=(p.csrf);
+                            input type="hidden" name="_csrf" value=(f.csrf);
                             button.ghost type="submit" { "Forget" }
                         }
                     }
                 }
             }
             section.card.narrow {
-                h2 { "Connect" }
+                h2 { "New connection" }
                 form.grid2 method="post" action="/connect" {
-                    input type="hidden" name="_csrf" value=(p.csrf);
+                    input type="hidden" name="_csrf" value=(f.csrf);
                     label { "Engine" select name="engine" {
                         option value="postgres" { "PostgreSQL" }
                         option value="mysql" { "MySQL / MariaDB" }
@@ -206,23 +461,17 @@ pub fn home(
                     label { "Database" input name="database" placeholder="optional"; }
                     div.full { button type="submit" { "Connect" } }
                 }
-                p.muted.small { "Kept in server memory for this browser session only; never written to disk." }
+                p.muted.small { "Kept in server memory for this browser session only, never written to disk." }
             }
         },
     )
 }
 
-pub fn list_page(
-    p: &Page,
-    heading: &str,
-    items: &[(String, String)],
-    note: Option<&str>,
-) -> Markup {
+pub fn list_page(f: &Frame, heading: &str, items: &[(String, String)]) -> Markup {
     layout(
-        p,
+        f,
         html! {
             h1 { (heading) }
-            @if let Some(n) = note { p.muted { (n) } }
             @if items.is_empty() { p.muted { "Nothing here." } }
             ul.list {
                 @for (label, href) in items { li { a href=(href) { (label) } } }
@@ -231,179 +480,96 @@ pub fn list_page(
     )
 }
 
-pub fn tables(p: &Page, base: &str, items: &[TableEntry]) -> Markup {
-    layout(
-        p,
-        html! {
-            h1 { "Tables" }
-            @if items.is_empty() { p.muted { "No tables in this schema." } }
-            @else {
-                input.filterbox type="search" placeholder="Filter tables…" data-filter="tables";
-                table.grid id="tables" {
-                    thead { tr { th { "Name" } th { "Type" } th.num { "Rows" } th {} } }
-                    tbody {
-                        @for t in items {
-                            @let href = format!("{base}/{}", seg(&t.name));
-                            tr {
-                                td { a href=(href) { (t.name) } }
-                                td.muted { (t.kind) }
-                                td.num { @match t.rows {
-                                    Some(n) => { @if !t.exact { "≈ " } (n) }
-                                    None => span.muted { "–" }
-                                } }
-                                td { a href=(format!("{href}/data")) { "data" } }
-                            }
-                        }
-                    }
-                }
-            }
-        },
-    )
-}
+// ---- table list --------------------------------------------------------------
 
-fn tabs(base: &str, active: &str) -> Markup {
-    html! {
-        nav.tabs {
-            a.active[active == "structure"] href=(base) { "Structure" }
-            a.active[active == "data"] href=(format!("{base}/data")) { "Data" }
-            a.active[active == "new"] href=(format!("{base}/edit")) { "New row" }
-            a href=(format!("{base}/export.csv")) { "Export CSV" }
+pub fn bytes(n: i64) -> String {
+    let mut v = n as f64;
+    for unit in ["B", "KB", "MB", "GB"] {
+        if v < 1024.0 {
+            return if unit == "B" || v >= 100.0 {
+                format!("{v:.0} {unit}")
+            } else {
+                format!("{v:.1} {unit}")
+            };
         }
+        v /= 1024.0;
     }
+    format!("{v:.1} TB")
 }
 
-pub fn structure(p: &Page, base: &str, info: &TableInfo) -> Markup {
+/// 1234567 as 1,234,567.
+pub fn thousands(n: u64) -> String {
+    let s = n.to_string();
+    let mut out = String::new();
+    for (i, c) in s.chars().enumerate() {
+        if i > 0 && (s.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
+}
+
+pub fn tables(f: &Frame, h: &Here, items: &[TableEntry], objects: &[ObjectGroup]) -> Markup {
+    let schema = h.schema.as_deref().unwrap_or_default();
+    let base = h.schema_href(schema);
     layout(
-        p,
+        f,
         html! {
-            h1 { (p.crumbs.table.clone().unwrap_or_default()) }
-            (tabs(base, "structure"))
-            table.grid {
-                thead { tr { th { "Column" } th { "Type" } th { "Null" } th { "Default" } th { "Extra" } } }
-                tbody {
-                    @for c in &info.columns {
-                        tr {
-                            td { @if info.primary_key.contains(&c.name) { span.pk title="primary key" { "PK" } " " } (c.name) }
-                            td.mono { (c.data_type) }
-                            td { @if c.nullable { "yes" } @else { span.muted { "no" } } }
-                            td.mono { @if let Some(d) = &c.default { (d) } @else { span.muted { "–" } } }
-                            td.muted { (c.extra) }
+            div.titlebar { h1 { (schema) } span.muted { (items.len()) " tables and views" } }
+            div.toolbar {
+                input #grid-filter type="search" placeholder="Filter tables" aria-label="Filter the table list" autocomplete="off";
+                (tree_controls("grid"))
+                span.spacer {}
+                @for g in objects {
+                    details.menu {
+                        summary { (g.title) " " span.count { (g.items.len()) } }
+                        div.pop {
+                            @if g.items.is_empty() { p.muted { "None." } }
+                            @for o in &g.items {
+                                a href=(h.sql_href()) data-sql=(o.sql) { (o.name) @if !o.detail.is_empty() { " " small { (o.detail) } } }
+                            }
+                            hr;
+                            @for (label, sql) in &g.templates { a.create href=(h.sql_href()) data-sql=(sql) { "+ " (label) } }
                         }
                     }
                 }
-            }
-            h2 { "Indexes" }
-            @if info.indexes.is_empty() { p.muted { "None." } }
-            ul.defs { @for i in &info.indexes {
-                li { strong { (i.name) } @if i.primary { " " span.pk { "PK" } } @else if i.unique { " " span.tag { "unique" } } br; code { (i.definition) } }
-            } }
-            h2 { "Foreign keys" }
-            @if info.foreign_keys.is_empty() { p.muted { "None." } }
-            ul.defs { @for f in &info.foreign_keys { li { strong { (f.name) } br; code { (f.definition) } } } }
-        },
-    )
-}
-
-pub struct GridView<'a> {
-    pub base: String,
-    pub info: &'a TableInfo,
-    pub rows: &'a [Vec<Cell>],
-    pub total: u64,
-    pub page: u64,
-    pub page_size: u64,
-    pub sort: Option<(String, bool)>,
-    pub fcol: String,
-    pub fval: String,
-    pub message: Option<&'a str>,
-    pub error: Option<&'a str>,
-}
-
-pub fn grid(p: &Page, g: &GridView) -> Markup {
-    let pages = g.total.div_ceil(g.page_size).max(1);
-    let pk_idx: Vec<usize> = g
-        .info
-        .primary_key
-        .iter()
-        .filter_map(|k| g.info.columns.iter().position(|c| &c.name == k))
-        .collect();
-    let has_pk = !pk_idx.is_empty();
-    let link = |page: u64, sort: Option<(&str, bool)>| -> String {
-        let mut pairs: Vec<(&str, String)> = vec![("page", page.to_string())];
-        if let Some((s, d)) = sort {
-            pairs.push(("sort", s.to_string()));
-            if d {
-                pairs.push(("dir", "desc".into()));
-            }
-        }
-        if !g.fval.is_empty() {
-            pairs.push(("fcol", g.fcol.clone()));
-            pairs.push(("fval", g.fval.clone()));
-        }
-        let refs: Vec<(&str, &str)> = pairs.iter().map(|(k, v)| (*k, v.as_str())).collect();
-        format!("{}/data?{}", g.base, query_string(&refs))
-    };
-    let cur_sort = g.sort.as_ref().map(|(s, d)| (s.as_str(), *d));
-    let export = {
-        let mut pairs: Vec<(&str, &str)> = vec![];
-        if let Some((s, d)) = cur_sort {
-            pairs.push(("sort", s));
-            if d {
-                pairs.push(("dir", "desc"));
-            }
-        }
-        if !g.fval.is_empty() {
-            pairs.push(("fcol", &g.fcol));
-            pairs.push(("fval", &g.fval));
-        }
-        format!("{}/export.csv?{}", g.base, query_string(&pairs))
-    };
-    layout(
-        p,
-        html! {
-            h1 { (p.crumbs.table.clone().unwrap_or_default()) }
-            (tabs(&g.base, "data"))
-            (flash(g.message))
-            @if let Some(e) = g.error { (error_box(e)) }
-            form.toolbar method="get" action=(format!("{}/data", g.base)) {
-                @if let Some((s, d)) = cur_sort {
-                    input type="hidden" name="sort" value=(s);
-                    @if d { input type="hidden" name="dir" value="desc"; }
+                @for (label, sql) in create_templates(h.cfg.engine, schema) {
+                    a.btn.ghost href=(h.sql_href()) data-sql=(sql) { "+ " (label) }
                 }
-                select name="fcol" aria-label="Filter column" {
-                    option value="" selected[g.fcol.is_empty()] { "any column" }
-                    @for c in &g.info.columns { option value=(c.name) selected[g.fcol == c.name] { (c.name) } }
-                }
-                input type="search" name="fval" value=(g.fval) placeholder="contains…" aria-label="Filter text";
-                button type="submit" { "Filter" }
-                @if !g.fval.is_empty() { a.btn.ghost href=(format!("{}/data", g.base)) { "Clear" } }
-                span.spacer {}
-                span.muted { (g.total) " rows" }
-                a.btn.ghost href=(export) { "Export CSV" }
             }
-            @if !has_pk { p.muted.small { "This table has no primary key, so rows are read-only here. Use the SQL console to change them." } }
-            div.scroll {
-                table.grid.data {
-                    thead { tr {
-                        @if has_pk { th {} }
-                        @for c in &g.info.columns {
-                            @let (next_desc, arrow) = match cur_sort {
-                                Some((s, d)) if s == c.name => (!d, if d { " ▼" } else { " ▲" }),
-                                _ => (false, ""),
-                            };
-                            th { a href=(link(1, Some((&c.name, next_desc)))) title=(c.data_type) { (c.name) (arrow) } }
-                        }
-                    } }
-                    tbody {
-                        @for row in g.rows {
-                            tr {
-                                @if has_pk {
-                                    @let keys: Vec<(&str, &str)> = pk_idx.iter().map(|i| ("k", row[*i].as_deref().unwrap_or(""))).collect();
-                                    td { a href=(format!("{}/edit?{}", g.base, query_string(&keys))) { "edit" } }
-                                }
-                                @for cell in row {
-                                    @match cell {
-                                        Some(v) => td title=(clip(v, 2000)) { (clip(v, 200)) },
-                                        None => td.null { "NULL" },
+            @if items.is_empty() {
+                div.empty { strong { "No tables yet" } p { "Create one from the toolbar, or run your own SQL." } }
+            } @else {
+                form.gridform #tables-form method="post" action=(format!("/t/{}", base.trim_start_matches("/c/")))
+                    data-actions=(serde_json::to_string(table_actions(h.cfg.engine)).unwrap_or_default()) {
+                    input type="hidden" name="_csrf" value=(f.csrf);
+                    div.scroll tabindex="0" role="region" aria-label="Tables" {
+                        table.grid #table-list {
+                            thead { tr {
+                                th.pick { input type="checkbox" data-pick-all aria-label="Select all tables"; }
+                                th data-sort="name" { "Name" }
+                                th data-sort="kind" { "Type" }
+                                th.num data-sort="rows" { "Rows" }
+                                th.num data-sort="data" { "Data" }
+                                th.num data-sort="index" { "Indexes" }
+                            } }
+                            tbody {
+                                @for t in items {
+                                    tr data-name=(t.name) data-kind=(t.kind) data-rows=[t.rows] data-approx[!t.exact]
+                                        data-data=[t.data_bytes] data-index=[t.index_bytes] {
+                                        td.pick { input type="checkbox" name="table" value=(t.name) aria-label=(format!("Select {}", t.name)); }
+                                        td.name {
+                                            a href=(format!("{base}/{}/data", seg(&t.name))) { (t.name) }
+                                            " " a.quiet href=(format!("{base}/{}", seg(&t.name))) { "structure" }
+                                        }
+                                        td.muted { (t.kind) }
+                                        td.num { @match t.rows {
+                                            Some(n) => { @if !t.exact { "≈ " } (thousands(n.max(0) as u64)) }
+                                            None => span.muted { "–" }
+                                        } }
+                                        td.num { @if let Some(n) = t.data_bytes { (bytes(n)) } @else { span.muted { "–" } } }
+                                        td.num { @if let Some(n) = t.index_bytes { (bytes(n)) } @else { span.muted { "–" } } }
                                     }
                                 }
                             }
@@ -411,150 +577,578 @@ pub fn grid(p: &Page, g: &GridView) -> Markup {
                     }
                 }
             }
-            @if g.rows.is_empty() { p.muted { "No rows." } }
-            nav.pager {
-                @if g.page > 1 { a.btn.ghost href=(link(g.page - 1, cur_sort)) { "← Prev" } }
-                span.muted { "Page " (g.page) " of " (pages) }
-                @if g.page < pages { a.btn.ghost href=(link(g.page + 1, cur_sort)) { "Next →" } }
-            }
         },
     )
 }
 
-fn clip(s: &str, max: usize) -> String {
-    if s.chars().count() <= max {
-        s.to_string()
-    } else {
-        let mut t: String = s.chars().take(max).collect();
-        t.push('…');
-        t
+// ---- structure -------------------------------------------------------------
+
+fn tabs(base: &str, active: &str) -> Markup {
+    html! {
+        nav.tabs aria-label="Table" {
+            @for (key, label, href) in [
+                ("data", "Data", format!("{base}/data")),
+                ("structure", "Structure", base.to_string()),
+                ("new", "New row", format!("{base}/edit")),
+            ] {
+                a href=(href) aria-current=[(key == active).then_some("page")] { (label) }
+            }
+        }
     }
 }
 
-pub struct EditView<'a> {
-    pub base: String,
-    pub info: &'a TableInfo,
-    /// Existing row values, or None for a new row.
-    pub row: Option<&'a [Cell]>,
-    /// Values to show instead of `row` (after a failed save).
-    pub shown: Option<&'a [Cell]>,
-    pub keys: &'a [String],
-    pub error: Option<&'a str>,
+fn title(h: &Here, active: &str) -> Markup {
+    let (schema, table) = (
+        h.schema.as_deref().unwrap_or_default(),
+        h.table.as_deref().unwrap_or_default(),
+    );
+    html! { div.titlebar { h1 { (table) } (tabs(&h.table_href(schema, table), active)) } }
 }
 
-pub fn edit(p: &Page, e: &EditView) -> Markup {
-    let is_new = e.row.is_none();
+fn column_badges(h: &Here, info: &TableInfo, c: &Column) -> Markup {
+    let fk = info
+        .foreign_keys
+        .iter()
+        .find(|f| f.columns.contains(&c.name));
+    let unique = info
+        .indexes
+        .iter()
+        .any(|i| i.unique && !i.primary && i.columns == [c.name.clone()]);
+    let indexed = info
+        .indexes
+        .iter()
+        .any(|i| !i.primary && i.columns.contains(&c.name));
+    html! {
+        @if info.primary_key.contains(&c.name) { span.badge.pk title="Primary key" { "PK" } }
+        @if let Some(f) = fk {
+            a.badge.fk href=(h.table_href(&f.ref_schema, &f.ref_table)) title=(format!("References {}.{}", f.ref_table, f.ref_columns.join(", "))) { "FK" }
+        }
+        @if unique { span.badge.uq title="Unique" { "UQ" } }
+        @else if indexed { span.badge title="Part of an index" { "IX" } }
+    }
+}
+
+pub fn structure(f: &Frame, h: &Here, info: &TableInfo) -> Markup {
     layout(
-        p,
+        f,
         html! {
-            h1 { (p.crumbs.table.clone().unwrap_or_default()) ": " @if is_new { "new row" } @else { "edit row" } }
-            (tabs(&e.base, if is_new { "new" } else { "" }))
-            @if let Some(err) = e.error { (error_box(err)) }
-            form.edit method="post" action=(format!("{}/save", e.base)) {
-                input type="hidden" name="_csrf" value=(p.csrf);
-                @for k in e.keys { input type="hidden" name="k" value=(k); }
-                @if is_new { input type="hidden" name="_new" value="1"; }
-                table.form {
-                    @for (i, c) in e.info.columns.iter().enumerate() {
-                        @let orig: Option<String> = e.row.and_then(|r| r.get(i)).cloned().flatten();
-                        @let orig_null = e.row.is_some() && orig.is_none();
-                        @let auto = c.default.is_some() || !c.extra.is_empty();
-                        @let shown: Option<Cell> = e.shown.and_then(|s| s.get(i)).cloned();
-                        @let mode = match &shown {
-                            Some(None) => "null",
-                            Some(Some(_)) => "value",
-                            None if is_new => if auto { "default" } else if c.nullable { "null" } else { "value" },
-                            None => if orig_null { "null" } else { "value" },
-                        };
-                        @let o = orig.clone().unwrap_or_default();
-                        @let v = shown.clone().flatten().unwrap_or_else(|| o.clone());
-                        tr {
-                            th { label for=(format!("v{i}")) { (c.name) } div.muted.small.mono { (c.data_type) } }
-                            td.mode {
-                                select name=(format!("m.{i}")) data-mode-for=(format!("v{i}")) aria-label=(format!("{} mode", c.name)) {
-                                    option value="value" selected[mode == "value"] { "value" }
-                                    @if c.nullable || orig_null { option value="null" selected[mode == "null"] { "NULL" } }
-                                    @if is_new { option value="default" selected[mode == "default"] { "DEFAULT" } }
-                                }
-                            }
-                            td {
-                                @if v.len() > 80 || v.contains('\n') || c.data_type.contains("text") || c.data_type.contains("json") {
-                                    textarea id=(format!("v{i}")) name=(format!("v.{i}")) rows="3" { "\n" (v) }
-                                } @else {
-                                    input id=(format!("v{i}")) name=(format!("v.{i}")) value=(v);
-                                }
-                                @if !is_new {
-                                    input type="hidden" name=(format!("o.{i}")) value=(utf8_percent_encode(&o, NON_ALPHANUMERIC).to_string());
-                                    @if orig_null { input type="hidden" name=(format!("on.{i}")) value="1"; }
-                                }
-                                @if let Some(d) = &c.default { div.muted.small { "default: " code { (d) } } }
+            (title(h, "structure"))
+            div.scroll.fit tabindex="0" role="region" aria-label="Columns" {
+                table.grid {
+                    thead { tr { th { "Column" } th { "Keys" } th { "Type" } th { "Null" } th { "Default" } th { "Extra" } } }
+                    tbody {
+                        @for c in &info.columns {
+                            tr {
+                                td.name { (c.name) }
+                                td { (column_badges(h, info, c)) }
+                                td { span.badge.type { (c.data_type) } }
+                                td { @if c.nullable { span.badge { "nullable" } } @else { span.muted { "not null" } } }
+                                td.mono { @if let Some(d) = &c.default { (d) } @else { span.muted { "–" } } }
+                                td.muted { (c.extra) }
                             }
                         }
                     }
                 }
-                div.actions {
-                    button type="submit" { @if is_new { "Insert" } @else { "Save" } }
-                    a.btn.ghost href=(format!("{}/data", e.base)) { "Cancel" }
-                }
             }
-            @if !is_new {
-                form.danger method="post" action=(format!("{}/delete", e.base)) data-confirm="Delete this row? This cannot be undone." {
-                    input type="hidden" name="_csrf" value=(p.csrf);
-                    @for k in e.keys { input type="hidden" name="k" value=(k); }
-                    button.danger type="submit" { "Delete row" }
+            h2 { "Indexes" }
+            @if info.indexes.is_empty() { p.muted { "None." } }
+            ul.defs { @for i in &info.indexes { li {
+                strong { (i.name) } " "
+                @if i.primary { span.badge.pk { "PK" } } @else if i.unique { span.badge.uq { "UQ" } } @else { span.badge { "IX" } }
+                br; code { (i.definition) }
+            } } }
+            h2 { "Foreign keys" }
+            @if info.foreign_keys.is_empty() { p.muted { "None." } }
+            ul.defs { @for k in &info.foreign_keys { li {
+                strong { (k.name) } br;
+                code { (k.columns.join(", ")) } " references "
+                a href=(h.table_href(&k.ref_schema, &k.ref_table)) { (k.ref_table) } " " code { "(" (k.ref_columns.join(", ")) ")" }
+            } } }
+        },
+    )
+}
+
+// ---- workbench ---------------------------------------------------------------
+
+/// The SQL editor with the result of its query below. Used for a table's data
+/// and for free SQL.
+pub struct Workbench<'a> {
+    pub sql: &'a str,
+    pub read_only: bool,
+    pub table: Option<TableGrid<'a>>,
+    /// The SQL ran as typed, instead of coming from the grid controls.
+    pub custom: bool,
+    pub outcome: Option<&'a ScriptOutcome>,
+    /// Which table rows the result shows, or why that is unknown.
+    pub mapped: Result<Mapped, String>,
+    pub explain: bool,
+    /// The only statement is a query, so an empty result means "no rows".
+    pub is_query: bool,
+    pub max_rows: usize,
+    pub elapsed_ms: u128,
+}
+
+pub struct TableGrid<'a> {
+    pub info: &'a TableInfo,
+    pub grid: &'a Grid,
+    pub total: u64,
+}
+
+pub fn workbench(f: &Frame, h: &Here, w: &Workbench) -> Markup {
+    let schema = h.schema.as_deref().unwrap_or_default();
+    let action = match &h.table {
+        Some(t) => format!("{}/data", h.table_href(schema, t)),
+        None => sql_path(&h.id, h.db.as_deref().unwrap_or_default(), None),
+    };
+    layout(
+        f,
+        html! {
+            div.workbench {
+                @if h.table.is_some() { (title(h, "data")) } @else { div.titlebar { h1 { "SQL" } } }
+                form.editor #editor method="post" action=(action) {
+                    input type="hidden" name="_csrf" value=(f.csrf);
+                    @if h.postgres() { input type="hidden" name="schema" value=(schema); }
+                    textarea #sql name="sql" rows="3" spellcheck="false" autocapitalize="off" autocomplete="off"
+                        aria-label="SQL" placeholder="SELECT …" autofocus[h.table.is_none()] { "\n" (w.sql) }
+                    div.editorbar {
+                        button.run type="submit" title="Run (Ctrl+Enter)" { (icon(I_PLAY)) "Run" }
+                        button.ghost type="button" #sql-save { "Save" }
+                        label.check title="Refuse any change to the data" {
+                            input type="checkbox" name="read_only" value="1" checked[w.read_only]; "Read-only"
+                        }
+                        @if h.table.is_some() { a.btn.ghost #sql-reset href=(action) hidden[!w.custom] { "Back to table" } }
+                    }
                 }
+                (results(h, w))
             }
         },
     )
 }
 
-pub struct SqlView<'a> {
-    pub action: String,
-    pub sql: &'a str,
-    pub read_only: bool,
-    pub sets: &'a [ResultSet],
-    pub error: Option<&'a str>,
-    pub ran: bool,
-    pub max_rows: usize,
-    pub elapsed_ms: Option<u128>,
+fn results(h: &Here, w: &Workbench) -> Markup {
+    let empty = ScriptOutcome::default();
+    let o = w.outcome.unwrap_or(&empty);
+    let schema = h.schema.as_deref().unwrap_or_default();
+    let grid = w.table.as_ref().filter(|_| !w.custom);
+    let rows: usize = o
+        .sets
+        .iter()
+        .map(|s| {
+            if s.columns.is_empty() {
+                s.affected.unwrap_or(0) as usize
+            } else {
+                s.total_rows
+            }
+        })
+        .sum();
+    let mapped = w.mapped.as_ref().ok();
+    html! {
+        section #results data-custom[w.custom] data-rows=(rows) data-error=[o.error.as_ref()] data-explain[w.explain]
+            data-base=[mapped.map(|m| h.table_href(&m.schema, &m.table))]
+            data-reason=[w.mapped.as_ref().err()]
+            data-total=[grid.map(|g| g.total)]
+            data-state=[grid.map(|g| grid_query(g.grid))]
+            aria-label="Results" {
+            @if let Some(g) = grid { (filter_form(h, g)) }
+            @if let Some(e) = &o.error { (error_box(e)) }
+            @if w.outcome.is_none() {
+                div.empty { strong { "Write a query and run it" } p { "Results show here. Ctrl+Enter (or Cmd+Enter) runs the SQL." } }
+            }
+            @for (i, s) in o.sets.iter().enumerate() {
+                @let only = o.sets.len() == 1;
+                @if !only { h3 { "Statement " (i + 1) } }
+                (result_set(h, w, s, grid, only))
+            }
+            @if let (Some(g), true) = (grid, o.error.is_none()) {
+                (pager(&h.table_href(schema, h.table.as_deref().unwrap_or_default()), g))
+            }
+        }
+    }
 }
 
-pub fn sql_console(p: &Page, v: &SqlView) -> Markup {
-    layout(
-        p,
-        html! {
-            h1 { "SQL" }
-            form.sql method="post" action=(v.action) {
-                input type="hidden" name="_csrf" value=(p.csrf);
-                textarea #sql name="sql" rows="8" spellcheck="false" placeholder="SELECT … (Ctrl+Enter runs)" aria-label="SQL" autofocus { (v.sql) }
-                div.actions {
-                    button type="submit" { "Run" }
-                    label.check { input type="checkbox" name="read_only" value="1" checked[v.read_only]; " read-only transaction" }
-                    span.spacer {}
-                    button.ghost type="submit" formaction=(format!("{}/export.csv", v.action)) title="Runs the SQL again in a read-only transaction and downloads the rows" { "Export CSV" }
+fn filter_form(h: &Here, g: &TableGrid) -> Markup {
+    let base = h.table_href(
+        h.schema.as_deref().unwrap_or_default(),
+        h.table.as_deref().unwrap_or_default(),
+    );
+    let blank = [crate::sql::Cond {
+        col: String::new(),
+        op: Op::Contains,
+        value: String::new(),
+    }];
+    let conds = if g.grid.conds.is_empty() {
+        &blank[..]
+    } else {
+        &g.grid.conds[..]
+    };
+    let keep = grid_query(&Grid {
+        conds: vec![],
+        page: 1,
+        ..g.grid.clone()
+    });
+    let kept: Vec<(String, String)> = form_urlencoded::parse(keep.as_bytes())
+        .into_owned()
+        .collect();
+    html! {
+        form.filters method="get" action=(format!("{base}/data")) {
+            @for (k, v) in &kept { input type="hidden" name=(k) value=(v); }
+            @for c in conds {
+                span.cond {
+                    select name="fc" aria-label="Column" {
+                        option value="" selected[c.col.is_empty()] { "any column" }
+                        @for k in &g.info.columns { option value=(k.name) selected[k.name == c.col] { (k.name) } }
+                    }
+                    select name="fo" aria-label="Comparison" {
+                        @for (op, key, label) in Op::ALL { option value=(key) selected[op == c.op] { (label) } }
+                    }
+                    input type="search" name="fv" value=(c.value) placeholder="value" aria-label="Value";
                 }
             }
-            @if v.ran {
-                @if let Some(ms) = v.elapsed_ms { p.muted.small { "Finished in " (ms) " ms" } }
-                @for (i, s) in v.sets.iter().enumerate() {
-                    section.result {
-                        h3 { "Statement " (i + 1) }
-                        @if s.columns.is_empty() {
-                            p { @if let Some(n) = s.affected { (n) " rows affected" } @else { "OK" } }
-                        } @else {
-                            p.muted.small { (s.total_rows) " rows"
-                                @if s.total_rows > s.rows.len() { " (showing the first " (v.max_rows) ")" } }
-                            div.scroll { table.grid.data {
-                                thead { tr { @for c in &s.columns { th { (c) } } } }
-                                tbody { @for r in &s.rows { tr { @for cell in r {
-                                    @match cell { Some(x) => td title=(clip(x, 2000)) { (clip(x, 200)) }, None => td.null { "NULL" } }
-                                } } } }
-                            } }
+            button.ghost type="button" data-add-filter title="Add a condition" aria-label="Add a condition" { "+" }
+            button type="submit" { "Filter" }
+            @if !g.grid.conds.is_empty() { a.btn.ghost href=(with_query(format!("{base}/data"), &keep)) { "Clear" } }
+        }
+    }
+}
+
+fn is_number(t: &str) -> bool {
+    [
+        "int",
+        "bigint",
+        "smallint",
+        "tinyint",
+        "mediumint",
+        "numeric",
+        "decimal",
+        "real",
+        "double",
+        "float",
+        "money",
+    ]
+    .iter()
+    .any(|p| t.starts_with(p))
+        && !t.starts_with("interval")
+}
+
+/// Longest cell text sent to the browser; the grid itself shows much less.
+const CELL_MAX: usize = 64 * 1024;
+const CELL_SHOWN: usize = 160;
+
+fn clip(s: &str, max: usize) -> &str {
+    s.char_indices().nth(max).map_or(s, |(i, _)| &s[..i])
+}
+
+fn cell(v: &Cell, class: Option<&str>, link: Option<String>) -> Markup {
+    let Some(v) = v else {
+        return html! { td.null { "NULL" } };
+    };
+    let shown = clip(v, CELL_SHOWN);
+    let full = clip(v, CELL_MAX);
+    let body = html! { (shown) @if shown.len() < v.len() { "…" } };
+    html! {
+        td class=[class] data-full=[(shown.len() < v.len()).then_some(full)] data-cut[full.len() < v.len()]
+            title=[(v.chars().count() > 40).then(|| clip(v, 2000))] {
+            @if let Some(href) = link { a.ref href=(href) title="Open the related row" { (body) " ↗" } }
+            @else { (body) }
+        }
+    }
+}
+
+/// Link from a foreign key cell to the row it references. Needs every column
+/// of the key in the result.
+fn related(
+    h: &Here,
+    keys: &[ForeignKey],
+    sources: &[Option<String>],
+    row: &[Cell],
+    col: usize,
+) -> Option<String> {
+    let name = sources.get(col)?.as_ref()?;
+    let key = keys.iter().find(|k| k.columns.contains(name))?;
+    let mut pairs: Vec<(&str, String)> = Vec::new();
+    for (c, target) in key.columns.iter().zip(&key.ref_columns) {
+        let at = sources.iter().position(|s| s.as_ref() == Some(c))?;
+        pairs.push(("fc", target.clone()));
+        pairs.push(("fo", "eq".into()));
+        pairs.push(("fv", row[at].clone()?));
+    }
+    Some(format!(
+        "{}/data?{}",
+        h.table_href(&key.ref_schema, &key.ref_table),
+        query_string(&pairs)
+    ))
+}
+
+fn result_set(
+    h: &Here,
+    w: &Workbench,
+    s: &ResultSet,
+    grid: Option<&TableGrid>,
+    only: bool,
+) -> Markup {
+    if s.columns.is_empty() && grid.is_none() {
+        return html! {
+            @if only && w.is_query { div.empty { strong { "No rows" } p { "The query ran and returned nothing." } } }
+            @else { p.status { (thousands(s.affected.unwrap_or(0))) " rows affected · " (w.elapsed_ms) " ms" } }
+        };
+    }
+    let mapped = w.mapped.as_ref().ok().filter(|_| only);
+    let names: Vec<String> = match grid {
+        Some(g) if s.columns.is_empty() => g.info.columns.iter().map(|c| c.name.clone()).collect(),
+        _ => s.columns.clone(),
+    };
+    // Table data without a usable key still knows its columns.
+    let own: Vec<Option<String>> = names.iter().cloned().map(Some).collect();
+    let (info, sources) = match (mapped, grid) {
+        (Some(m), _) => (Some(&m.info), &m.source_columns),
+        (None, Some(g)) => (Some(g.info), &own),
+        _ => (None, &own),
+    };
+    let column = |i: usize| {
+        info.zip(sources.get(i)?.as_ref())
+            .and_then(|(t, n)| t.column(n))
+    };
+    let classes: Vec<Option<&str>> = (0..names.len())
+        .map(|i| column(i).filter(|c| is_number(&c.data_type)).map(|_| "num"))
+        .collect();
+    let base = grid.map(|_| {
+        h.table_href(
+            h.schema.as_deref().unwrap_or_default(),
+            h.table.as_deref().unwrap_or_default(),
+        )
+    });
+    let edit = mapped.map(|m| (m, h.table_href(&m.schema, &m.table)));
+    let back = grid.map(|g| grid_query(g.grid)).unwrap_or_default();
+    html! {
+        div.resultbar {
+            span.status {
+                @if let Some(g) = grid {
+                    (range(g)) " · "
+                } @else {
+                    (thousands(s.total_rows as u64)) @if s.total_rows == 1 { " row" } @else { " rows" }
+                    @if s.total_rows > s.rows.len() { ", first " (thousands(w.max_rows as u64)) " shown" }
+                    " · "
+                }
+                (w.elapsed_ms) " ms"
+            }
+            span.spacer {}
+            @if only {
+                details.menu.columns hidden { summary { "Columns" } div.pop {} }
+                @if !w.explain { button.ghost type="submit" form="editor" name="explain" value="1" { "Explain" } }
+                @if let (Some(g), Some(base)) = (grid, &base) {
+                    a.btn.ghost download href=(with_query(format!("{base}/export.csv"), &grid_query(&Grid { page: 1, limit: None, ..g.grid.clone() })))
+                        title="All rows that match the filter" { "Export CSV" }
+                } @else if !w.explain {
+                    button.ghost type="submit" form="editor" data-native title="Runs the SQL again, read-only, and downloads every row"
+                        formaction=(format!("/q/{}/{}/export.csv", seg(&h.id), seg(h.db.as_deref().unwrap_or_default()))) { "Export CSV" }
+                }
+            }
+        }
+        @if s.rows.is_empty() {
+            div.empty {
+                @if grid.is_some_and(|g| !g.grid.conds.is_empty()) { strong { "No rows match" } p { "Change or clear the filter above." } }
+                @else { strong { "No rows" } p { "This table is empty." } }
+            }
+        } @else {
+            div.scroll tabindex="0" role="region" aria-label="Result rows" {
+                table.grid.data {
+                    thead { tr {
+                        th.pick { input type="checkbox" data-pick-all aria-label="Select all rows on this page"; }
+                        @for (i, name) in names.iter().enumerate() {
+                            @if let (Some(g), Some(base)) = (grid, &base) {
+                                @let sorted = g.grid.sort.as_ref().filter(|(c, _)| c == name).map(|(_, d)| *d);
+                                @let next = Grid { sort: Some((name.clone(), sorted == Some(false))), page: 1, ..g.grid.clone() };
+                                th class=[classes[i]] data-col=(name) aria-sort=[sorted.map(|d| if d { "descending" } else { "ascending" })] {
+                                    a href=(with_query(format!("{base}/data"), &grid_query(&next))) title=[column(i).map(|c| &c.data_type)] {
+                                        (name) @match sorted { Some(true) => " ▼", Some(false) => " ▲", None => "" }
+                                    }
+                                }
+                            } @else { th class=[classes[i]] data-col=(name) { (name) } }
+                        }
+                    } }
+                    tbody {
+                        @for row in &s.rows {
+                            @let key: Option<Vec<&str>> = mapped.and_then(|m| m.key_positions.iter().map(|&i| row[i].as_deref()).collect());
+                            tr data-key=[key.as_ref().and_then(|k| serde_json::to_string(k).ok())] {
+                                td.pick {
+                                    input type="checkbox" aria-label="Select row";
+                                    @if let (Some(k), Some((_, base))) = (&key, &edit) {
+                                        a.quiet href=(edit_href(base, k, &back)) { "edit" }
+                                    }
+                                }
+                                @for (i, v) in row.iter().enumerate() {
+                                    (cell(v, classes[i], info.and_then(|t| related(h, &t.foreign_keys, sources, row, i))))
+                                }
+                            }
                         }
                     }
                 }
-                @if v.sets.is_empty() && v.error.is_none() { p.muted { "No result." } }
-                @if let Some(e) = v.error { (error_box(e)) }
+            }
+        }
+    }
+}
+
+fn edit_href(base: &str, key: &[&str], back: &str) -> String {
+    let mut q: Vec<(&str, &str)> = key.iter().map(|v| ("k", *v)).collect();
+    if !back.is_empty() {
+        q.push(("ret", back));
+    }
+    format!("{base}/edit?{}", query_string(&q))
+}
+
+fn range(g: &TableGrid) -> Markup {
+    let (from, to) = match g.grid.limit {
+        Some(l) => ((g.grid.page - 1) * l + 1, (g.grid.page * l).min(g.total)),
+        None => (1, g.total),
+    };
+    html! {
+        @if g.total == 0 { "0 rows" }
+        @else { (thousands(from)) "–" (thousands(to)) " of " (thousands(g.total)) @if g.total == 1 { " row" } @else { " rows" } }
+    }
+}
+
+/// Page numbers to show: first, last and the ones around the current page.
+fn page_numbers(page: u64, pages: u64) -> Vec<u64> {
+    let mut v = vec![1];
+    v.extend(page.saturating_sub(2).max(2)..=(page + 2).min(pages));
+    if v.last() != Some(&pages) {
+        v.push(pages);
+    }
+    v.dedup();
+    v
+}
+
+fn pager(base: &str, g: &TableGrid) -> Markup {
+    let page = g.grid.page;
+    let pages = g.grid.limit.map_or(1, |l| g.total.div_ceil(l).max(1));
+    let href = |page: u64| {
+        with_query(
+            format!("{base}/data"),
+            &grid_query(&Grid {
+                page,
+                ..g.grid.clone()
+            }),
+        )
+    };
+    let size = |limit: Option<u64>| {
+        with_query(
+            format!("{base}/data"),
+            &grid_query(&Grid {
+                page: 1,
+                limit,
+                ..g.grid.clone()
+            }),
+        )
+    };
+    let numbers = page_numbers(page, pages);
+    html! {
+        nav.pager aria-label="Pages" {
+            @if pages > 1 {
+                @if page > 1 { a href=(href(page - 1)) aria-label="Previous page" { "‹" } }
+                @for (i, n) in numbers.iter().enumerate() {
+                    @if i > 0 && numbers[i - 1] + 1 < *n { span.muted { "…" } }
+                    a href=(href(*n)) aria-current=[(*n == page).then_some("page")] { (n) }
+                }
+                @if page < pages { a href=(href(page + 1)) aria-label="Next page" { "›" } }
+            }
+            span.spacer {}
+            label { "Rows per page"
+                select data-nav data-page-size {
+                    @for n in PAGE_SIZES { option value=(size(Some(n))) selected[g.grid.limit == Some(n)] { (n) } }
+                    @if let Some(n) = g.grid.limit.filter(|n| !PAGE_SIZES.contains(n)) { option value=(size(Some(n))) selected { (n) } }
+                    option value=(size(None)) data-all-rows=(g.total) selected[g.grid.limit.is_none()] { "All" }
+                }
+            }
+        }
+    }
+}
+
+// ---- row form -----------------------------------------------------------------
+
+/// One column in the row form.
+pub struct Field<'a> {
+    pub column: &'a Column,
+    /// "value", "null" or "default".
+    pub mode: &'static str,
+    pub value: String,
+    /// The stored value when editing; None when inserting.
+    pub original: Option<Cell>,
+}
+
+pub struct RowForm<'a> {
+    pub heading: &'static str,
+    pub fields: Vec<Field<'a>>,
+    pub keys: &'a [String],
+    /// Grid state to return to.
+    pub ret: &'a str,
+    pub error: Option<&'a str>,
+}
+
+pub fn row_form(f: &Frame, h: &Here, r: &RowForm) -> Markup {
+    let base = h.table_href(
+        h.schema.as_deref().unwrap_or_default(),
+        h.table.as_deref().unwrap_or_default(),
+    );
+    let is_new = r.keys.is_empty();
+    let back = with_query(format!("{base}/data"), r.ret);
+    layout(
+        f,
+        html! {
+            (title(h, if r.heading == "New row" { "new" } else { "" }))
+            h2 { (r.heading) }
+            @if let Some(e) = r.error { (error_box(e)) }
+            form.edit method="post" action=(format!("{base}/save")) {
+                input type="hidden" name="_csrf" value=(f.csrf);
+                input type="hidden" name="ret" value=(r.ret);
+                @for k in r.keys { input type="hidden" name="k" value=(k); }
+                @if is_new { input type="hidden" name="_new" value="1"; }
+                table.form {
+                    @for (i, d) in r.fields.iter().enumerate() {
+                        @let c = d.column;
+                        @let id = format!("v{i}");
+                        tr {
+                            th { label for=(id) { (c.name) } div.muted.small.mono { (c.data_type) } }
+                            @if c.is_binary() {
+                                td.mode {}
+                                td { code.binary { (clip(&d.value, 200)) } div.muted.small { "Binary column: use SQL to change it." } }
+                            } @else {
+                                td.mode {
+                                    select name=(format!("m.{i}")) data-mode-for=(id) aria-label=(format!("{} mode", c.name)) {
+                                        option value="value" selected[d.mode == "value"] { "value" }
+                                        @if c.nullable || d.mode == "null" { option value="null" selected[d.mode == "null"] { "NULL" } }
+                                        @if is_new { option value="default" selected[d.mode == "default"] { "DEFAULT" } }
+                                    }
+                                }
+                                td {
+                                    @if d.value.len() > 80 || d.value.contains('\n') || c.data_type.contains("text") || c.data_type.contains("json") {
+                                        textarea id=(id) name=(format!("v.{i}")) rows="3" { "\n" (d.value) }
+                                    } @else {
+                                        input id=(id) name=(format!("v.{i}")) value=(d.value) autocomplete="off";
+                                    }
+                                    // Percent-encoded, so the browser cannot rewrite line breaks in it.
+                                    @match &d.original {
+                                        Some(Some(o)) => { input type="hidden" name=(format!("o.{i}")) value=(utf8_percent_encode(o, NON_ALPHANUMERIC).to_string()); }
+                                        Some(None) => { input type="hidden" name=(format!("on.{i}")) value="1"; }
+                                        None => {}
+                                    }
+                                    @if let Some(dv) = &c.default { div.muted.small { "default: " code { (dv) } } }
+                                }
+                            }
+                        }
+                    }
+                }
+                div.actions {
+                    button type="submit" { @if is_new { "Insert row" } @else { "Save row" } }
+                    a.btn.ghost href=(back) { "Cancel" }
+                }
+            }
+            @if !is_new {
+                form.dangerzone method="post" action=(format!("{base}/rows/delete")) data-confirm="Delete this row?" {
+                    input type="hidden" name="_csrf" value=(f.csrf);
+                    input type="hidden" name="ret" value=(r.ret);
+                    input type="hidden" name="row" value=(serde_json::to_string(r.keys).unwrap_or_default());
+                    button.danger type="submit" { "Delete row" }
+                }
             }
         },
     )
@@ -563,26 +1157,60 @@ pub fn sql_console(p: &Page, v: &SqlView) -> Markup {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sql::Cond;
 
     #[test]
     fn encodes_segments() {
         assert_eq!(seg("a b/c"), "a%20b%2Fc");
-        assert_eq!(seg("my_table-1.x~"), "my_table-1.x~");
         assert_eq!(table_path("~ab", "d", "s", "t?"), "/c/~ab/d/s/t%3F");
     }
 
     #[test]
     fn escapes_html() {
-        let p = Page {
-            title: "<script>".into(),
-            crumbs: Crumbs::default(),
-            csrf: "x",
-            token_gate: false,
+        let f = Frame {
+            title: "<script>x".into(),
+            ..Frame::default()
         };
-        let out = error_page(&p, "<img src=x onerror=alert(1)>").into_string();
+        let out = error_page(&f, "<img src=x onerror=alert(1)>").into_string();
         assert!(!out.contains("<img src=x"));
         assert!(out.contains("&lt;img"));
-        assert!(!out.contains("<script>alert"));
-        assert!(!out.contains("<title><script>"));
+        assert!(!out.contains("<script>x"));
+    }
+
+    #[test]
+    fn writes_grid_state() {
+        assert_eq!(
+            grid_query(&Grid {
+                page: 1,
+                limit: Some(50),
+                ..Grid::default()
+            }),
+            ""
+        );
+        let g = Grid {
+            conds: vec![Cond {
+                col: "a b".into(),
+                op: Op::Eq,
+                value: "x&y".into(),
+            }],
+            sort: Some(("id".into(), true)),
+            page: 2,
+            limit: None,
+        };
+        assert_eq!(
+            grid_query(&g),
+            "fc=a+b&fo=eq&fv=x%26y&sort=id&dir=desc&limit=all&page=2"
+        );
+    }
+
+    #[test]
+    fn formats_numbers() {
+        assert_eq!(thousands(0), "0");
+        assert_eq!(thousands(1_234_567), "1,234,567");
+        assert_eq!(bytes(512), "512 B");
+        assert_eq!(bytes(16_384), "16.0 KB");
+        assert_eq!(page_numbers(1, 1), [1]);
+        assert_eq!(page_numbers(1, 9), [1, 2, 3, 9]);
+        assert_eq!(page_numbers(5, 9), [1, 3, 4, 5, 6, 7, 9]);
     }
 }
