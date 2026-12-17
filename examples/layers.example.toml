@@ -1,0 +1,20 @@
+# Saved connections for layers. Copy this file, fill in your own values,
+# and keep it private (chmod 600): it holds passwords.
+#
+#   layers --config layers.toml
+
+[[connection]]
+name = "local-postgres"      # shown in the UI and used in URLs
+engine = "postgres"          # "postgres" or "mysql" (MariaDB works too)
+host = "127.0.0.1"
+port = 5432                  # optional; defaults to 5432 / 3306
+user = "app"
+password = "change-me"
+database = "app"             # optional; PostgreSQL falls back to "postgres"
+
+[[connection]]
+name = "local-mysql"
+engine = "mysql"
+host = "127.0.0.1"
+user = "app"
+password = "change-me"
