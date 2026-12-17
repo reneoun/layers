@@ -2,102 +2,195 @@
 
 **Bring your own database: browse, query, personalise.**
 
-layers is a small, fast database admin UI for PostgreSQL and MySQL/MariaDB.
-It is one Rust binary that serves a web page on your machine. Point it at a
-database and you can look through schemas and tables, edit rows, run SQL and
-export CSV.
+A small, fast database admin UI for PostgreSQL and MySQL/MariaDB. One Rust
+binary serves a web page on your own machine: look through tables, edit rows,
+run SQL, export CSV.
+
+![A table in layers: side panel with grouped tables, SQL editor, row grid, and an action bar for three selected rows](docs/screenshots/workbench.png)
 
 It is for:
 
-- **People working with AI and data** who need a database UI, but don't want
-  to build a database engine or an admin panel from scratch, and who still
-  want something small enough to read, fork and make their own.
-- **Anyone who just wants to look at their data** or run a SQL query without
+- **People working with AI and data** who need a database UI without building
+  an engine or admin panel from scratch, and want something small enough to
+  read, fork and make their own.
+- **Anyone who just wants to look at their data** or run a query without
   installing a heavy desktop client.
 
-The code base is deliberately small (a few thousand lines, no JavaScript build
-step), so changing it is realistic. A plugin system and AI-assisted SQL are on
-the [roadmap](#roadmap); they are not built yet.
+[Set up with AI](#set-up-with-ai) ·
+[Set up by hand](#set-up-by-hand) ·
+[Features](#features) ·
+[Configuration](#configuration) ·
+[Security](#security-notes) ·
+[Development](#development) ·
+[Roadmap](#roadmap)
+
+## Set up with AI
+
+Let your own coding agent (Claude Code, Cursor or any other that can run
+commands) do the installation. layers itself has no AI in it; this is only a
+prompt to copy:
+
+```text
+Set up layers, a local database admin web UI, on this machine.
+Source and docs: https://github.com/reneoun/layers
+
+Rules:
+- Never ask me for a password in chat, and never print, log or read back one.
+  I type passwords into the config file myself. After I have edited that file,
+  do not open or print it.
+- Keep layers on 127.0.0.1. Do not change the bind address.
+- Do not write to any database and do not run SQL during setup.
+- Ask me before you install Rust or system packages.
+
+Steps:
+1. Run `rustc --version`. layers needs Rust 1.94 or newer and a C compiler
+   (`cc`). If something is missing or too old, tell me and propose the
+   official way to install it (https://rustup.rs for Rust).
+2. Run `cargo install --git https://github.com/reneoun/layers --locked`.
+   It compiles for a few minutes. Check with `layers --version`; if the command
+   is not found, use `~/.cargo/bin/layers`.
+3. Use the config file ~/.config/layers/connections.toml. If that folder is
+   inside a git repository, choose one that is not. If the file already exists,
+   leave it as it is and go to step 5. Otherwise create it empty with mode 600
+   in a folder with mode 700.
+4. Ask me for the engine, host, port, user and database name, but not for the
+   password. Write one block per connection:
+
+     [[connection]]
+     name = "my-database"
+     engine = "postgres"        # or "mysql", also for MariaDB
+     host = "127.0.0.1"
+     port = 5432                # MySQL: 3306
+     user = "app"
+     password = 'change-me'
+     database = "app"
+
+   Then ask me to replace change-me in the file, keeping the single quotes,
+   and wait until I say it is done.
+5. Start it in the background so that it keeps running:
+   `layers --config ~/.config/layers/connections.toml`
+   It reads the file only at startup. Restart it after every change.
+6. Check that http://127.0.0.1:7290/ answers with status 200. Then check each
+   connection: http://127.0.0.1:7290/c/<name>, following redirects, must end
+   with status 200. If not, show me the error text, without the config file.
+7. Tell me the address to open, the command to start layers again, and how to
+   stop it.
+```
+
+## Set up by hand
+
+You need [Rust](https://rustup.rs) 1.94 or newer and a C compiler (`cc`).
+
+1. Install. This compiles for a few minutes.
+
+   ```sh
+   cargo install --git https://github.com/reneoun/layers --locked
+   ```
+
+2. Make a private config file, outside any git repository.
+
+   ```sh
+   mkdir -p ~/.config/layers && chmod 700 ~/.config/layers
+   touch ~/.config/layers/connections.toml
+   chmod 600 ~/.config/layers/connections.toml
+   ```
+
+3. Open it in your editor and add a connection.
+
+   ```toml
+   [[connection]]
+   name = "my-database"
+   engine = "postgres"   # or "mysql", also for MariaDB
+   user = "app"
+   password = 'change-me'
+   database = "app"
+   ```
+
+4. Start layers and open <http://127.0.0.1:7290>.
+
+   ```sh
+   layers --config ~/.config/layers/connections.toml
+   ```
+
+Only want a quick look? Run `layers` without a config file and fill in the form
+on the start page. To update, run the install command again.
 
 ## Features
 
-- **PostgreSQL and MySQL/MariaDB** through one UI (tested on PostgreSQL 18 and MySQL 8.4).
-- **Saved connections** from a TOML file, plus a login form for one-off
-  connections that live only in server memory for your browser session.
+### Browse
+
+![Table list with tables grouped by name prefix, row counts, sizes and bulk actions](docs/screenshots/tables.png)
+
 - **Side panel** with connection, database and schema pickers and a table
-  filter. `snake_case` tables are grouped by prefix in a tree you can switch
-  off. Ctrl+B (or Cmd+B) hides the panel, and layers remembers it.
-- **Workbench**: a table page always shows the SQL behind its grid in an
-  editor, with the rows right below. Sorting, filtering and paging rewrite that
-  SQL. Change it and press Run or Ctrl+Enter to see your own result in place;
-  edits never run by themselves. The SQL page uses the same layout.
-- **Row grid**: scrolls in its own box with a sticky header and first column,
-  one or more filter conditions, 25 to 500 rows per page or all, a column
-  picker that is remembered per table, a copy button on each cell, and links
-  from foreign keys to the rows they reference.
-- **Row selection**: pick rows, or all rows that match the filter, and edit,
-  clone, copy, export or delete them from a bar at the bottom. Results of your
-  own SQL get the same actions when layers can prove that each row is one row
-  of one table with its full primary key. Otherwise it offers copy and export
-  and says why.
-- **Edit rows** by primary key: update only the fields you changed, insert
-  with DEFAULT or NULL per column. Every row edit and delete runs in a
-  transaction and is rolled back unless exactly the expected number of rows is
-  affected.
-- **Table list** with row counts (exact for small tables, estimated for large
-  ones) and sizes, and bulk actions: analyze, vacuum or optimize, truncate,
-  drop. Destructive ones name the tables and ask first.
-- **Structure**: columns with key and type badges, defaults, indexes and
-  foreign keys. Dropdowns list routines, events, sequences and types, with SQL
-  templates to create new ones.
-- **SQL**: run one or more statements, see each result set, affected row counts
-  and errors. EXPLAIN in one click. Optional read-only transaction.
+  filter. Ctrl+B (Cmd+B) hides it.
+- **Prefix tree**: `snake_case` tables are grouped by name. Switch to a flat
+  list if you prefer.
+- **Table list** with row counts (estimated for large tables), sizes and bulk
+  actions: analyze, vacuum or optimize, truncate, drop. Destructive ones name
+  the tables and ask first.
+- **Structure**: columns with key and type badges, indexes, foreign keys,
+  routines, events, sequences and types.
+
+### Query
+
+![SQL page with a query that joins two tables and its result below](docs/screenshots/sql.png)
+
+- **The SQL is always visible.** A table page shows the query behind its grid.
+  Sorting, filtering and paging rewrite it. Edit it and press Run or Ctrl+Enter;
+  edits never run by themselves.
+- **SQL page** for anything else: several statements at once, EXPLAIN, and an
+  optional read-only transaction.
 - **SQL library**: recent queries and saved scripts with tags and search, kept
-  in your browser, with JSON export and import.
-- **Connect panel**: a shell command that asks for the password and writes an
-  env file, and a prompt that tells an AI coding agent how to use it.
-- **CSV export** of a table (with the current filter and sort), of selected
-  rows or of a query result. Table and query exports stream, so large tables do
-  not fill memory.
-- **Light and dark** themes that follow your system setting.
-- **One binary**, about 8 MB, with HTML, CSS and JS built in.
+  in your browser. Export and import as JSON.
 
-## Quick start
+### Edit and export
 
-You need a Rust toolchain (1.94 or newer).
+- **Select rows**, or all rows that match the filter, then edit, clone, copy,
+  export or delete them from the bar at the bottom.
+- **Safe edits**: only changed fields are written. Each edit or delete is
+  rolled back unless exactly the expected number of rows is affected.
+- **Your own SQL** gets the same actions when layers can prove that each row is
+  one row of one table with its full primary key. Otherwise it offers copy and
+  export and says why.
+- **Grid**: sticky header, column picker, 25 to 500 rows per page or all, links
+  from foreign keys to the rows they reference.
+- **CSV export** of tables, selected rows and query results. Table and query
+  exports stream, so large tables do not fill memory.
 
-```sh
-cargo install --git https://github.com/reneoun/layers
-cp examples/layers.example.toml layers.toml   # or write your own
-chmod 600 layers.toml
-layers --config layers.toml
-```
+### Connect other tools
 
-Open <http://127.0.0.1:7290>.
+![Connect panel with a shell command that writes an env file and a prompt for a coding agent](docs/screenshots/connect.png)
 
-Without `--config` you can still connect with the form on the start page.
+The Connect panel gives you a shell command that asks for the password and
+writes an env file, and a prompt that tells a coding agent how to use it. Both
+are plain text to copy, without the password.
+
+### Light and dark
+
+![A MySQL table in dark mode](docs/screenshots/dark.png)
+
+Follows your system setting, and works on narrow screens.
 
 ## Configuration
 
-Saved connections live in a TOML file (see
-[`examples/layers.example.toml`](examples/layers.example.toml)):
+Saved connections live in a TOML file with one `[[connection]]` block each. See
+[`examples/layers.example.toml`](examples/layers.example.toml).
 
-```toml
-[[connection]]
-name = "local-postgres"   # shown in the UI and used in URLs
-engine = "postgres"       # "postgres" or "mysql" (MariaDB works too)
-host = "127.0.0.1"
-port = 5432               # optional; defaults to 5432 / 3306
-user = "app"
-password = "change-me"
-database = "app"          # optional; PostgreSQL falls back to "postgres"
-```
+| Key | Required | Default | Meaning |
+| --- | --- | --- | --- |
+| `name` | yes | | Shown in the UI and used in URLs. Must be unique and not start with `~` |
+| `engine` | yes | | `"postgres"` or `"mysql"` (also for MariaDB) |
+| `host` | no | `127.0.0.1` | Server address |
+| `port` | no | `5432` / `3306` | Server port |
+| `user` | yes | | Database user |
+| `password` | no | empty | Use single quotes, so special characters stay as they are |
+| `database` | no | `postgres` / none | Database to open first |
 
-Command-line options (each also has an environment variable):
+layers reads the file at startup. Restart it after a change.
 
 | Option | Environment | Default | Meaning |
 | --- | --- | --- | --- |
-| `--config <file>` | `LAYERS_CONFIG` | none | TOML file with saved connections |
+| `--config <file>` | `LAYERS_CONFIG` | none | File with saved connections |
 | `--bind <addr>` | `LAYERS_BIND` | `127.0.0.1:7290` | Address and port to listen on |
 | `--token <secret>` | `LAYERS_TOKEN` | none | Ask for this token before showing any page |
 | `--allow-host <name>` | | | Extra host name accepted in the `Host` header (repeatable) |
@@ -135,23 +228,6 @@ Treat it like a database client with a web front end.
 - The SQL editor runs whatever you type. "Read-only" is a safety
   net for queries, not a sandbox: a `COMMIT` inside your script ends it.
 
-## Roadmap
-
-Planned, **not built yet**:
-
-- **Plugin system**: add pages, actions and column renderers without forking.
-- **AI-assisted SQL**: describe what you want, get a query to review, using a
-  model and key you bring yourself.
-- **Charts and visualisation** of query results.
-- Personalisation: themes and saved layouts.
-- CSV import, and export as SQL or JSON.
-- Editing several rows at once.
-- Moving and copying tables between databases.
-- SQLite support.
-- Prebuilt binaries and a Docker image.
-
-Ideas and pull requests are welcome.
-
 ## Development
 
 ```sh
@@ -180,6 +256,23 @@ vanilla JS. sqlx talks to the databases. Values are read back as text, so any
 column type displays without per-type code. `src/catalog.rs` decides whether a
 result row can be edited: the SQL must be a plain SELECT from one table, and the
 server's own column metadata must say the same.
+
+## Roadmap
+
+Planned, **not built yet**:
+
+- **Plugin system**: add pages, actions and column renderers without forking.
+- **AI-assisted SQL**: describe what you want, get a query to review, using a
+  model and key you bring yourself.
+- **Charts and visualisation** of query results.
+- Personalisation: themes and saved layouts.
+- CSV import, and export as SQL or JSON.
+- Editing several rows at once.
+- Moving and copying tables between databases.
+- SQLite support.
+- Prebuilt binaries and a Docker image.
+
+Ideas and pull requests are welcome.
 
 ## License
 

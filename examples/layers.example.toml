@@ -9,7 +9,7 @@ engine = "postgres"          # "postgres" or "mysql" (MariaDB works too)
 host = "127.0.0.1"
 port = 5432                  # optional; defaults to 5432 / 3306
 user = "app"
-password = "change-me"
+password = 'change-me'      # single quotes keep special characters as they are
 database = "app"             # optional; PostgreSQL falls back to "postgres"
 
 [[connection]]
@@ -17,4 +17,4 @@ name = "local-mysql"
 engine = "mysql"
 host = "127.0.0.1"
 user = "app"
-password = "change-me"
+password = 'change-me'

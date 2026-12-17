@@ -86,9 +86,25 @@ struct FileConfig {
     connections: Vec<ConnConfig>,
 }
 
+/// Say where the file is wrong without quoting it: the TOML library's own
+/// text shows the source line, which can hold a password.
+fn describe(text: &str, e: &toml::de::Error) -> String {
+    let Some(span) = e.span() else {
+        return e.message().to_string();
+    };
+    let at = text.get(..span.start).unwrap_or("").matches('\n').count();
+    let line = text.lines().nth(at).unwrap_or("");
+    let reason = if line.to_lowercase().contains("password") {
+        "the password is not valid TOML text. Put it in single quotes: password = '...'"
+    } else {
+        e.message()
+    };
+    format!("line {}: {reason}", at + 1)
+}
+
 /// Parse a config file's text.
 pub fn parse(text: &str) -> Result<Vec<ConnConfig>, String> {
-    let file: FileConfig = toml::from_str(text).map_err(|e| e.to_string())?;
+    let file: FileConfig = toml::from_str(text).map_err(|e| describe(text, &e))?;
     let mut seen = std::collections::HashSet::new();
     for c in &file.connections {
         if c.name.trim().is_empty() {
@@ -167,6 +183,26 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.contains("duplicate"));
+    }
+
+    #[test]
+    fn errors_never_show_the_password() {
+        for bad in [
+            r#""se\cret99""#,
+            "secret99",
+            "99secret",
+            "9999",
+            r#""se"cret99""#,
+        ] {
+            let text = format!("[[connection]]\nname = 'a'\npassword = {bad}\nuser = 'u'\n");
+            let e = parse(&text).unwrap_err();
+            assert!(e.starts_with("line 3: the password"), "{e}");
+            assert!(!e.contains("cret") && !e.contains("99"), "{e}");
+        }
+        let e = parse("[[connection]]\nname = 'a'\nengin = 'mysql'\npassword = 'hunter2'\n");
+        let e = e.unwrap_err();
+        assert!(e.contains("line 3") && e.contains("engin"), "{e}");
+        assert!(!e.contains("hunter2"), "{e}");
     }
 
     #[test]
