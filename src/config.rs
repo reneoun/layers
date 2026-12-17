@@ -2,7 +2,7 @@
 
 use serde::Deserialize;
 use std::fmt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// The database engines layers can talk to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
@@ -12,6 +12,9 @@ pub enum Engine {
     Postgres,
     #[serde(alias = "mariadb")]
     Mysql,
+    /// A local database file.
+    #[serde(alias = "sqlite3")]
+    Sqlite,
 }
 
 impl Engine {
@@ -19,6 +22,7 @@ impl Engine {
         match self {
             Engine::Postgres => "PostgreSQL",
             Engine::Mysql => "MySQL / MariaDB",
+            Engine::Sqlite => "SQLite",
         }
     }
 
@@ -26,6 +30,7 @@ impl Engine {
         match self {
             Engine::Postgres => 5432,
             Engine::Mysql => 3306,
+            Engine::Sqlite => 0,
         }
     }
 
@@ -33,6 +38,7 @@ impl Engine {
         match s {
             "postgres" | "postgresql" | "pg" => Some(Engine::Postgres),
             "mysql" | "mariadb" => Some(Engine::Mysql),
+            "sqlite" | "sqlite3" => Some(Engine::Sqlite),
             _ => None,
         }
     }
@@ -44,23 +50,111 @@ impl Engine {
 pub struct ConnConfig {
     pub name: String,
     pub engine: Engine,
-    #[serde(default = "default_host")]
+    /// Server address; empty means `127.0.0.1`. Not used by SQLite.
+    #[serde(default)]
     pub host: String,
     pub port: Option<u16>,
+    /// Required for PostgreSQL and MySQL; not used by SQLite.
+    #[serde(default)]
     pub user: String,
     #[serde(default)]
     pub password: String,
     /// Default database. PostgreSQL connects to `postgres` when it is not set.
     pub database: Option<String>,
-}
-
-fn default_host() -> String {
-    "127.0.0.1".to_string()
+    /// SQLite: absolute path of the database file.
+    pub path: Option<PathBuf>,
+    /// SQLite: create the file when it does not exist. Off by default, so a
+    /// mistyped path is an error instead of a new empty database.
+    #[serde(default)]
+    pub create: bool,
+    /// SQLite: open the file read-only.
+    #[serde(default)]
+    pub read_only: bool,
 }
 
 impl ConnConfig {
     pub fn port(&self) -> u16 {
         self.port.unwrap_or(self.engine.default_port())
+    }
+
+    pub fn host(&self) -> &str {
+        if self.host.is_empty() {
+            "127.0.0.1"
+        } else {
+            &self.host
+        }
+    }
+
+    /// A SQLite connection to `path`, for code that builds one by hand.
+    pub fn sqlite(name: &str, path: impl Into<PathBuf>) -> ConnConfig {
+        ConnConfig {
+            name: name.to_string(),
+            engine: Engine::Sqlite,
+            host: String::new(),
+            port: None,
+            user: String::new(),
+            password: String::new(),
+            database: None,
+            path: Some(path.into()),
+            create: false,
+            read_only: false,
+        }
+    }
+
+    /// Check the keys that belong to the engine. Messages name keys, never values.
+    fn validate(&self) -> Result<(), String> {
+        let who = format!("connection {:?}", self.name);
+        if self.engine != Engine::Sqlite {
+            for (key, set) in [
+                ("path", self.path.is_some()),
+                ("create", self.create),
+                ("read_only", self.read_only),
+            ] {
+                if set {
+                    return Err(format!("{who}: {key} only applies to engine = \"sqlite\""));
+                }
+            }
+            if self.user.is_empty() {
+                return Err(format!("{who}: user is required"));
+            }
+            return Ok(());
+        }
+        for (key, set) in [
+            ("host", !self.host.is_empty()),
+            ("port", self.port.is_some()),
+            ("user", !self.user.is_empty()),
+            ("password", !self.password.is_empty()),
+            ("database", self.database.is_some()),
+        ] {
+            if set {
+                return Err(format!(
+                    "{who}: {key} does not apply to engine = \"sqlite\"; use path"
+                ));
+            }
+        }
+        let Some(path) = &self.path else {
+            return Err(format!(
+                "{who}: engine = \"sqlite\" needs path = \"/absolute/path/to/file.db\""
+            ));
+        };
+        if !path.is_absolute() {
+            return Err(format!(
+                "{who}: path must be absolute, because it would depend on where layers was started"
+            ));
+        }
+        if self.create && self.read_only {
+            return Err(format!("{who}: create and read_only cannot both be true"));
+        }
+        if path.is_dir() {
+            return Err(format!("{who}: path {} is a directory", path.display()));
+        }
+        if !self.create && !path.exists() {
+            return Err(format!(
+                "{who}: {} does not exist. Fix the path, or set create = true to make a new database",
+                path.display()
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -75,6 +169,9 @@ impl fmt::Debug for ConnConfig {
             .field("user", &self.user)
             .field("password", &"<redacted>")
             .field("database", &self.database)
+            .field("path", &self.path)
+            .field("create", &self.create)
+            .field("read_only", &self.read_only)
             .finish()
     }
 }
@@ -119,6 +216,7 @@ pub fn parse(text: &str) -> Result<Vec<ConnConfig>, String> {
         if !seen.insert(c.name.clone()) {
             return Err(format!("duplicate connection name {:?}", c.name));
         }
+        c.validate()?;
     }
     Ok(file.connections)
 }
@@ -171,7 +269,7 @@ mod tests {
         .unwrap();
         assert_eq!(conns.len(), 2);
         assert_eq!(conns[0].port(), 5432);
-        assert_eq!(conns[0].host, "127.0.0.1");
+        assert_eq!(conns[0].host(), "127.0.0.1");
         assert_eq!(conns[1].engine, Engine::Mysql);
         assert_eq!(conns[1].port(), 3307);
     }
@@ -203,6 +301,67 @@ mod tests {
         let e = e.unwrap_err();
         assert!(e.contains("line 3") && e.contains("engin"), "{e}");
         assert!(!e.contains("hunter2"), "{e}");
+    }
+
+    fn sqlite_block(extra: &str) -> String {
+        format!("[[connection]]\nname = 'f'\nengine = 'sqlite'\n{extra}\n")
+    }
+
+    #[test]
+    fn parses_sqlite_connections() {
+        let file = std::env::temp_dir().join(format!("layers-cfg-{}.db", std::process::id()));
+        std::fs::write(&file, b"").unwrap();
+        let p = file.display();
+        let c = &parse(&sqlite_block(&format!("path = '{p}'\nread_only = true"))).unwrap()[0];
+        assert_eq!(c.engine, Engine::Sqlite);
+        assert_eq!(c.path.as_deref(), Some(file.as_path()));
+        assert!(c.read_only && !c.create);
+        // A directory is not a database.
+        let dir = std::env::temp_dir();
+        let e = parse(&sqlite_block(&format!("path = '{}'", dir.display()))).unwrap_err();
+        assert!(e.contains("is a directory"), "{e}");
+        std::fs::remove_file(&file).unwrap();
+    }
+
+    #[test]
+    fn rejects_bad_sqlite_connections() {
+        let abs = std::env::temp_dir().join("layers-cfg-missing.db");
+        let abs = abs.display();
+        for (extra, expect) in [
+            ("", "needs path"),
+            ("path = 'relative/file.db'", "must be absolute"),
+            (&format!("path = '{abs}'"), "does not exist"),
+            (
+                &format!("path = '{abs}'\ncreate = true\nread_only = true"),
+                "cannot both be true",
+            ),
+            (
+                &format!("path = '{abs}'\ncreate = true\nuser = 'u'"),
+                "user does not apply",
+            ),
+            (
+                &format!("path = '{abs}'\ncreate = true\nhost = 'h'"),
+                "host does not apply",
+            ),
+            (
+                &format!("path = '{abs}'\ncreate = true\npassword = 'hunter2'"),
+                "password does not apply",
+            ),
+        ] {
+            let e = parse(&sqlite_block(extra)).unwrap_err();
+            assert!(e.contains(expect), "{extra}: {e}");
+            assert!(!e.contains("hunter2"), "{e}");
+        }
+        // The file keys belong to SQLite only; servers still need a user.
+        for extra in ["path = '/x'", "create = true", "read_only = true"] {
+            let text = format!("[[connection]]\nname='a'\nengine='pg'\nuser='u'\n{extra}\n");
+            assert!(
+                parse(&text).unwrap_err().contains("only applies"),
+                "{extra}"
+            );
+        }
+        let e = parse("[[connection]]\nname='a'\nengine='mysql'\n").unwrap_err();
+        assert!(e.contains("user is required"), "{e}");
     }
 
     #[test]

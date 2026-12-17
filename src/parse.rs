@@ -29,6 +29,7 @@ pub fn scan(sql: &str, engine: Engine) -> Result<Vec<(Tok, usize)>, &'static str
     let s: Vec<char> = sql.chars().collect();
     let at = |i: usize| s.get(i).copied().unwrap_or('\0');
     let mysql = engine == Engine::Mysql;
+    let lite = engine == Engine::Sqlite;
     let word_start = |c: char| c.is_alphabetic() || c == '_' || !c.is_ascii();
     let mut out = Vec::new();
     let mut depth = 0usize;
@@ -56,19 +57,27 @@ pub fn scan(sql: &str, engine: Engine) -> Result<Vec<(Tok, usize)>, &'static str
                 if s[i] == '*' && at(i + 1) == '/' {
                     level -= 1;
                     i += 2;
-                } else if !mysql && s[i] == '/' && at(i + 1) == '*' {
+                } else if !mysql && !lite && s[i] == '/' && at(i + 1) == '*' {
                     level += 1;
                     i += 2;
                 } else {
                     i += 1;
                 }
             }
-        } else if c == '\'' || c == '"' || (mysql && c == '`') {
+        } else if lite && c == '[' {
+            // [identifier]: no escapes, ends at the first ].
+            let Some(len) = s[i + 1..].iter().position(|&x| x == ']') else {
+                return Err("it has an unterminated quote");
+            };
+            out.push((Tok::Ident(s[i + 1..i + 1 + len].iter().collect()), depth));
+            i += len + 2;
+        } else if c == '\'' || c == '"' || ((mysql || lite) && c == '`') {
             let is_string = c == '\'' || (mysql && c == '"');
             // PostgreSQL honours backslashes only in E'...' strings.
             let escapes = is_string
                 && (mysql
-                    || (i > 0
+                    || (!lite
+                        && i > 0
                         && matches!(s[i - 1], 'e' | 'E')
                         && matches!(out.last(), Some((Tok::Word(w), _)) if w.len() == 1)));
             let mut text = String::new();
@@ -98,7 +107,7 @@ pub fn scan(sql: &str, engine: Engine) -> Result<Vec<(Tok, usize)>, &'static str
                 },
                 depth,
             ));
-        } else if !mysql && c == '$' && (at(i + 1) == '$' || word_start(at(i + 1))) {
+        } else if !mysql && !lite && c == '$' && (at(i + 1) == '$' || word_start(at(i + 1))) {
             // Dollar quoting: $tag$ ... $tag$
             let mut j = i + 1;
             while word_start(at(j)) || at(j).is_ascii_digit() {
@@ -214,7 +223,7 @@ fn is_clause(w: &str) -> bool {
 pub fn is_query(sql: &str, engine: Engine) -> bool {
     single(sql, engine).is_ok_and(|t| {
         [
-            "SELECT", "SHOW", "WITH", "EXPLAIN", "VALUES", "TABLE", "DESCRIBE", "DESC",
+            "SELECT", "SHOW", "WITH", "EXPLAIN", "VALUES", "TABLE", "DESCRIBE", "DESC", "PRAGMA",
         ]
         .iter()
         .any(|k| t[0].0.is(k))
@@ -224,7 +233,29 @@ pub fn is_query(sql: &str, engine: Engine) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use Engine::{Mysql, Postgres};
+    use Engine::{Mysql, Postgres, Sqlite};
+
+    #[test]
+    fn reads_sqlite_quoting() {
+        for (sql, name) in [
+            (
+                r#"SELECT * FROM "main"."Order Items" LIMIT 5"#,
+                "Order Items",
+            ),
+            ("SELECT * FROM [odd name] WHERE a = 'x;y'", "odd name"),
+            ("SELECT * FROM `t` WHERE a = 'it''s' -- c , d", "t"),
+            // No backslash escapes, no dollar quoting, no nested comments.
+            (r"SELECT * FROM t WHERE a = 'c:\'", "t"),
+            ("SELECT * /* a /* b */ FROM t", "t"),
+        ] {
+            assert_eq!(single_table_select(sql, Sqlite), Ok(name.into()), "{sql}");
+        }
+        assert!(single_statement(r"SELECT '\'; DELETE FROM a; --'", Sqlite).is_err());
+        assert!(single_statement("SELECT [a;b] FROM t", Sqlite).is_ok());
+        assert!(single_statement("SELECT [a FROM t", Sqlite).is_err());
+        assert!(single_table_select("SELECT * FROM a JOIN b", Sqlite).is_err());
+        assert!(is_query("PRAGMA table_info(t)", Sqlite));
+    }
 
     #[test]
     fn accepts_plain_selects() {

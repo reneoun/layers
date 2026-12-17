@@ -3,11 +3,11 @@ name = "layers"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.94"
-description = "Lightweight database admin web UI for PostgreSQL and MySQL: browse, query, edit, export."
+description = "Lightweight database admin web UI for PostgreSQL, MySQL and SQLite: browse, query, edit, export."
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/reneoun/layers"
 readme = "README.md"
-keywords = ["database", "postgres", "mysql", "admin", "sql"]
+keywords = ["database", "postgres", "mysql", "sqlite", "admin"]
 categories = ["database", "web-programming", "command-line-utilities"]
 
 [profile.release]
@@ -25,7 +25,7 @@ percent-encoding = "2.3.2"
 rand = "0.10.5"
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
-sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio", "tls-rustls", "postgres", "mysql"] }
+sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio", "tls-rustls", "postgres", "mysql", "sqlite"] }
 subtle = "2.6.1"
 tokio = { version = "1.54.2", features = ["macros", "rt-multi-thread", "net", "signal", "sync", "time"] }
 tokio-stream = "0.1.19"

@@ -1,4 +1,4 @@
-//! layers: a small web UI to browse, query and edit PostgreSQL and MySQL databases.
+//! layers: a small web UI to browse, query and edit PostgreSQL, MySQL and SQLite databases.
 
 pub mod catalog;
 pub mod config;

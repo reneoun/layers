@@ -175,6 +175,8 @@ impl Ctx {
                     .unwrap_or_else(|| "postgres".into()),
             ),
             Engine::Mysql => t.cfg.database.clone(),
+            // One file, one database.
+            Engine::Sqlite => None,
         };
         let key = format!("{}\u{0}{}", t.pool_key, db.as_deref().unwrap_or(""));
         let mut pools = self.state.pools.lock().unwrap();
@@ -375,6 +377,13 @@ pub async fn connect(State(state): St, Extension(sid): Extension<Sid>, body: Byt
     let Some(engine) = Engine::parse(form.get("engine").unwrap_or("")) else {
         return fail("Choose an engine.");
     };
+    if engine == Engine::Sqlite {
+        // A file path typed into a web page would let anyone who reaches the
+        // page open any file. SQLite files are listed in the config file.
+        return fail(
+            "SQLite files are added in the config file (engine = \"sqlite\", path = ...).",
+        );
+    }
     let port = match form.get("port").map(str::trim).unwrap_or("") {
         "" => None,
         p => match p.parse::<u16>() {
@@ -400,14 +409,17 @@ pub async fn connect(State(state): St, Extension(sid): Extension<Sid>, body: Byt
         user,
         password: form.get("password").unwrap_or("").to_string(),
         database,
+        path: None,
+        create: false,
+        read_only: false,
     };
-    cfg.name = format!("{}@{}:{}", cfg.user, cfg.host, cfg.port());
+    cfg.name = format!("{}@{}:{}", cfg.user, cfg.host(), cfg.port());
     // Try it before keeping it.
     let probe = Pool::new(
         &cfg,
         cfg.database.as_deref().or(match engine {
             Engine::Postgres => Some("postgres"),
-            Engine::Mysql => None,
+            Engine::Mysql | Engine::Sqlite => None,
         }),
     );
     if let Err(e) = probe.databases().await {
@@ -455,6 +467,9 @@ pub async fn conn_root(
 ) -> Response {
     let ctx = Ctx::new(state, sid);
     let t = tri!(ctx.target(&conn));
+    if t.cfg.engine == Engine::Sqlite {
+        return Redirect::to(&views::schema_path(&t.id, "main", "main")).into_response();
+    }
     if let Some(db) = &t.cfg.database {
         return Redirect::to(&views::db_path(&t.id, db)).into_response();
     }
@@ -475,7 +490,7 @@ pub async fn db_root(
 ) -> Response {
     let ctx = Ctx::new(state, sid);
     let t = tri!(ctx.target(&conn));
-    if t.cfg.engine == Engine::Mysql {
+    if t.cfg.engine != Engine::Postgres {
         return Redirect::to(&views::schema_path(&t.id, &db, &db)).into_response();
     }
     let here = tri!(ctx.here(&t, Some(&db), None, None).await);
@@ -697,6 +712,7 @@ impl TableCtx {
             &self.info.typed_columns(),
             &self.info.primary_key,
             g,
+            true,
         )
     }
 
@@ -920,7 +936,7 @@ async fn run_sql(
     } else if explain {
         // EXPLAIN covers only the first statement; a second one would run.
         Some(match parse::single_statement(&typed, engine) {
-            Ok(()) => run(format!("EXPLAIN {typed}"), true).await,
+            Ok(()) => run(format!("{}{typed}", sql::explain_prefix(engine)), true).await,
             Err(why) => failed(format!("Cannot explain this query: {why}.")),
         })
     } else {
@@ -1344,7 +1360,16 @@ pub async fn export_table(
         limit: None,
         ..grid_from(&query(raw), &tc.info)
     };
-    let sql = tc.select(&g);
+    // The file's own columns only, not the hidden key the grid shows.
+    let sql = sql::grid_select(
+        tc.engine(),
+        &tc.schema,
+        &tc.table,
+        &tc.info.typed_columns(),
+        &tc.info.primary_key,
+        &g,
+        false,
+    );
     stream_csv(
         &tc.table,
         tc.pool.clone(),

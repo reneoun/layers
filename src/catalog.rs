@@ -32,9 +32,10 @@ pub struct Column {
 }
 
 impl Column {
-    /// MySQL columns that hold raw bytes. They are shown as hex, so their
+    /// MySQL and SQLite columns that hold raw bytes. They are shown as hex, so their
     /// text form cannot be written back or used as a key.
     pub fn is_binary(&self) -> bool {
+        let declared = self.data_type.to_ascii_lowercase();
         self.cast.is_empty()
             && [
                 "binary",
@@ -48,7 +49,7 @@ impl Column {
                 "vector",
             ]
             .iter()
-            .any(|t| self.data_type.split('(').next() == Some(t))
+            .any(|t| declared.split('(').next() == Some(t))
     }
 }
 
@@ -76,6 +77,10 @@ pub struct TableInfo {
     pub primary_key: Vec<String>,
     pub indexes: Vec<Index>,
     pub foreign_keys: Vec<ForeignKey>,
+    /// SQLite: the table has no primary key, so rows are addressed by this
+    /// hidden column (`rowid`) instead. It is also the only entry of
+    /// `primary_key`.
+    pub rowid_key: Option<String>,
 }
 
 impl TableInfo {
@@ -145,6 +150,11 @@ pub fn table_actions(e: Engine) -> &'static [(&'static str, &'static str, bool)]
             ("truncate", "Truncate", true),
             ("drop", "Drop", true),
         ],
+        Engine::Sqlite => &[
+            ("analyze", "Analyze", false),
+            ("truncate", "Empty", true),
+            ("drop", "Drop", true),
+        ],
         Engine::Mysql => &[
             ("analyze", "Analyze", false),
             ("optimize", "Optimize", false),
@@ -176,6 +186,9 @@ pub fn table_action_sql(
             .map(|(n, _)| qualified(e, schema, n))
             .collect()
     };
+    if e == Engine::Sqlite {
+        return sqlite_action_sql(action, schema, tables);
+    }
     if action == "drop" {
         // Views first: they may depend on the tables.
         return Ok([
@@ -207,7 +220,46 @@ pub fn table_action_sql(
             names.join(", ")
         )],
         (Engine::Postgres, _) => vec![format!("{} {}", action.to_uppercase(), names.join(", "))],
+        (Engine::Sqlite, _) => unreachable!("handled above"),
     })
+}
+
+/// SQLite takes one table per statement. Inside one transaction, so a failure
+/// part way changes nothing.
+fn sqlite_action_sql(
+    action: &str,
+    schema: &str,
+    tables: &[(String, String)],
+) -> Result<Vec<String>, String> {
+    let e = Engine::Sqlite;
+    let mut out = vec!["BEGIN".to_string()];
+    if action == "drop" {
+        // Views first: they may depend on the tables.
+        for kind in ["view", "table"] {
+            for (n, _) in tables.iter().filter(|(_, k)| k == kind) {
+                out.push(format!(
+                    "DROP {} {}",
+                    kind.to_uppercase(),
+                    qualified(e, schema, n)
+                ));
+            }
+        }
+    } else {
+        for (name, kind) in tables {
+            if kind != "table" {
+                return Err(format!(
+                    "{name} is a {kind}; {action} works on tables only."
+                ));
+            }
+            let target = qualified(e, schema, name);
+            out.push(match action {
+                "truncate" => format!("DELETE FROM {target}"),
+                _ => format!("ANALYZE {target}"),
+            });
+        }
+    }
+    out.push("COMMIT".to_string());
+    Ok(out)
 }
 
 fn text(c: &Cell) -> String {
@@ -248,6 +300,7 @@ impl Pool {
         let q = match self.engine() {
             Engine::Postgres => "SELECT current_setting('server_version')",
             Engine::Mysql => "SELECT CAST(VERSION() AS CHAR)",
+            Engine::Sqlite => "SELECT CAST(sqlite_version() AS TEXT)",
         };
         Ok(first_col(self.rows(q, vec![]).await?).concat())
     }
@@ -261,6 +314,8 @@ impl Pool {
             Engine::Mysql => {
                 "SELECT CAST(SCHEMA_NAME AS CHAR) FROM information_schema.SCHEMATA ORDER BY 1"
             }
+            // One file, one database. Attached files are not listed.
+            Engine::Sqlite => "SELECT 'main'",
         };
         Ok(first_col(self.rows(q, vec![]).await?))
     }
@@ -293,8 +348,14 @@ impl Pool {
                    CAST(TABLE_ROWS AS CHAR), CAST(DATA_LENGTH AS CHAR), CAST(INDEX_LENGTH AS CHAR) \
                  FROM information_schema.TABLES WHERE TABLE_SCHEMA = ? ORDER BY TABLE_NAME"
             }
+            Engine::Sqlite => {
+                "SELECT CAST(name AS TEXT), CASE WHEN type = 'view' THEN 'view' ELSE 'table' END, \
+                   NULL, NULL, NULL \
+                 FROM sqlite_schema WHERE type IN ('table', 'view') \
+                   AND name NOT LIKE 'sqlite\\_%' ESCAPE '\\' ORDER BY name"
+            }
         };
-        let rows = self.rows(q, vec![Some(schema.to_string())]).await?;
+        let rows = self.rows(q, self.schema_params(schema)).await?;
         Ok(rows
             .iter()
             .map(|r| TableEntry {
@@ -306,6 +367,15 @@ impl Pool {
                 index_bytes: int(&r[4]),
             })
             .collect())
+    }
+
+    /// The bind values of a query that lists a schema's tables. The SQLite
+    /// queries read the one file and take none; any other schema name is empty.
+    fn schema_params(&self, schema: &str) -> Vec<Cell> {
+        match self.engine() {
+            Engine::Sqlite => vec![],
+            _ => vec![Some(schema.to_string())],
+        }
     }
 
     /// Names and kinds only; cheap enough for the sidebar of every page.
@@ -324,8 +394,13 @@ impl Pool {
                    CAST(CASE TABLE_TYPE WHEN 'BASE TABLE' THEN 'table' ELSE 'view' END AS CHAR) \
                  FROM information_schema.TABLES WHERE TABLE_SCHEMA = ? ORDER BY TABLE_NAME"
             }
+            Engine::Sqlite => {
+                "SELECT CAST(name AS TEXT), CASE WHEN type = 'view' THEN 'view' ELSE 'table' END \
+                 FROM sqlite_schema WHERE type IN ('table', 'view') \
+                   AND name NOT LIKE 'sqlite\\_%' ESCAPE '\\' ORDER BY name"
+            }
         };
-        let rows = self.rows(q, vec![Some(schema.to_string())]).await?;
+        let rows = self.rows(q, self.schema_params(schema)).await?;
         Ok(rows.iter().map(|r| (text(&r[0]), text(&r[1]))).collect())
     }
 
@@ -357,6 +432,7 @@ impl Pool {
         match self.engine() {
             Engine::Postgres => self.pg_table_info(names).await,
             Engine::Mysql => self.my_table_info(names).await,
+            Engine::Sqlite => self.lite_table_info(schema, table).await,
         }
     }
 
@@ -454,6 +530,7 @@ impl Pool {
             primary_key,
             indexes,
             foreign_keys,
+            ..TableInfo::default()
         })
     }
 
@@ -541,6 +618,181 @@ impl Pool {
             primary_key,
             indexes,
             foreign_keys,
+            ..TableInfo::default()
+        })
+    }
+
+    async fn lite_table_info(&self, schema: &str, table: &str) -> Result<TableInfo, String> {
+        let at = || vec![Some(table.to_string()), Some(schema.to_string())];
+        // `type` is table, view, virtual or shadow; `wr` is 1 for WITHOUT ROWID.
+        let kind = self
+            .rows(
+                "SELECT CAST(type AS TEXT), CAST(wr AS TEXT) FROM pragma_table_list \
+                 WHERE schema = ?2 AND name = ?1",
+                at(),
+            )
+            .await?;
+        let Some(kind) = kind.first() else {
+            return Ok(TableInfo::default());
+        };
+        let is_table = text(&kind[0]) == "table";
+        let has_rowid = is_table && text(&kind[1]) != "1";
+        let raw = self
+            .rows(
+                "SELECT CAST(name AS TEXT), CAST(type AS TEXT), CAST(\"notnull\" AS TEXT), \
+                   CAST(dflt_value AS TEXT), CAST(pk AS TEXT), CAST(hidden AS TEXT) \
+                 FROM pragma_table_xinfo(?1, ?2) ORDER BY cid",
+                at(),
+            )
+            .await?;
+        // Hidden 1 is a virtual table's own column; 2 and 3 are generated.
+        let raw: Vec<_> = raw.iter().filter(|r| text(&r[5]) != "1").collect();
+        if raw.is_empty() {
+            return Ok(TableInfo::default());
+        }
+        let mut pk: Vec<(i64, String)> = raw
+            .iter()
+            .filter_map(|r| int(&r[4]).filter(|n| *n > 0).map(|n| (n, text(&r[0]))))
+            .collect();
+        pk.sort();
+        let mut primary_key: Vec<String> = pk.into_iter().map(|(_, n)| n).collect();
+        // `INTEGER PRIMARY KEY` is an alias of the rowid: NULL picks the next number.
+        let rowid_alias = has_rowid
+            && primary_key.len() == 1
+            && raw.iter().any(|r| {
+                text(&r[0]) == primary_key[0] && text(&r[1]).eq_ignore_ascii_case("integer")
+            });
+        let columns: Vec<Column> = raw
+            .iter()
+            .map(|r| {
+                let name = text(&r[0]);
+                let declared = text(&r[1]).to_lowercase();
+                let is_pk = primary_key.contains(&name);
+                let extra = if matches!(text(&r[5]).as_str(), "2" | "3") {
+                    "generated"
+                } else if rowid_alias && is_pk {
+                    "auto_increment (rowid alias)"
+                } else {
+                    ""
+                };
+                Column {
+                    data_type: if declared.is_empty() {
+                        "any".into()
+                    } else {
+                        declared
+                    },
+                    nullable: text(&r[2]) != "1" && !is_pk,
+                    default: r[3].clone(),
+                    extra: extra.into(),
+                    name,
+                    ..Column::default()
+                }
+            })
+            .collect();
+
+        let mut indexes: Vec<Index> = Vec::new();
+        let listed = self
+            .rows(
+                "SELECT CAST(l.name AS TEXT), CAST(l.\"unique\" AS TEXT), CAST(l.origin AS TEXT), \
+                   (SELECT CAST(s.sql AS TEXT) FROM sqlite_schema s WHERE s.type = 'index' AND s.name = l.name) \
+                 FROM pragma_index_list(?1, ?2) l ORDER BY l.origin <> 'pk', l.seq",
+                at(),
+            )
+            .await?;
+        for r in &listed {
+            let name = text(&r[0]);
+            let parts = self
+                .rows(
+                    "SELECT CAST(name AS TEXT) FROM pragma_index_info(?1, ?2) ORDER BY seqno",
+                    vec![Some(name.clone()), Some(schema.to_string())],
+                )
+                .await?;
+            let unique = text(&r[1]) == "1";
+            let shown: Vec<String> = parts
+                .iter()
+                .map(|p| p[0].clone().unwrap_or_else(|| "(expression)".into()))
+                .collect();
+            indexes.push(Index {
+                primary: text(&r[2]) == "pk",
+                definition: r[3].clone().unwrap_or_else(|| {
+                    format!(
+                        "{}({})",
+                        if unique { "UNIQUE " } else { "" },
+                        shown.join(", ")
+                    )
+                }),
+                columns: parts.iter().filter_map(|p| p[0].clone()).collect(),
+                unique,
+                name,
+            });
+        }
+        // A rowid alias has no index of its own.
+        if !primary_key.is_empty() && !indexes.iter().any(|i| i.primary) {
+            indexes.insert(
+                0,
+                Index {
+                    name: "rowid".into(),
+                    definition: format!(
+                        "PRIMARY KEY({}), the rowid itself",
+                        primary_key.join(", ")
+                    ),
+                    columns: primary_key.clone(),
+                    unique: true,
+                    primary: true,
+                },
+            );
+        }
+
+        let rows = self
+            .rows(
+                "SELECT CAST(id AS TEXT), CAST(\"table\" AS TEXT), CAST(\"from\" AS TEXT), \
+                   CAST(\"to\" AS TEXT) FROM pragma_foreign_key_list(?1, ?2) ORDER BY id, seq",
+                at(),
+            )
+            .await?;
+        let mut foreign_keys = Vec::new();
+        for (_, parts) in groups(rows) {
+            let ref_table = text(&parts[0][1]);
+            let mut ref_columns: Vec<String> = parts.iter().filter_map(|r| r[3].clone()).collect();
+            if ref_columns.len() != parts.len() {
+                // `REFERENCES parent` with no column list means parent's primary key.
+                let pk = self
+                    .rows(
+                        "SELECT CAST(name AS TEXT) FROM pragma_table_info(?1, ?2) \
+                         WHERE pk > 0 ORDER BY pk",
+                        vec![Some(ref_table.clone()), Some(schema.to_string())],
+                    )
+                    .await?;
+                ref_columns = first_col(pk);
+            }
+            let columns: Vec<String> = parts.iter().map(|r| text(&r[2])).collect();
+            foreign_keys.push(ForeignKey {
+                // SQLite foreign keys have no names.
+                name: format!("{} -> {ref_table}", columns.join(", ")),
+                columns,
+                ref_schema: schema.to_string(),
+                ref_table,
+                ref_columns,
+            });
+        }
+
+        let mut rowid_key = None;
+        if primary_key.is_empty() && has_rowid {
+            // The rowid has three names; use one that no column hides.
+            if let Some(alias) = ["rowid", "_rowid_", "oid"]
+                .into_iter()
+                .find(|a| !columns.iter().any(|c| c.name.eq_ignore_ascii_case(a)))
+            {
+                rowid_key = Some(alias.to_string());
+                primary_key = vec![alias.to_string()];
+            }
+        }
+        Ok(TableInfo {
+            columns,
+            primary_key,
+            indexes,
+            foreign_keys,
+            rowid_key,
         })
     }
 
@@ -578,6 +830,14 @@ impl Pool {
                 )
                 .await?
             }
+            Source::Lite { table, .. } => {
+                self.rows(
+                    "SELECT 'main', CAST(name AS TEXT) FROM sqlite_schema \
+                     WHERE type = 'table' AND name = ?",
+                    vec![Some(table.clone())],
+                )
+                .await?
+            }
         };
         let [row] = &found[..] else {
             return Err("it does not read from an ordinary table".into());
@@ -585,7 +845,7 @@ impl Pool {
         let (schema, table) = (text(&row[0]), text(&row[1]));
         let same_name = match e {
             Engine::Postgres => table == written,
-            Engine::Mysql => table.eq_ignore_ascii_case(&written),
+            Engine::Mysql | Engine::Sqlite => table.eq_ignore_ascii_case(&written),
         };
         if !same_name {
             return Err("it reads the table through a view".into());
@@ -603,9 +863,22 @@ impl Pool {
                     .iter()
                     .find(|c| match s {
                         Source::Pg { column, .. } => c.attnum == *column,
-                        Source::My { column, .. } => c.name.eq_ignore_ascii_case(column),
+                        Source::My { column, .. } | Source::Lite { column, .. } => {
+                            c.name.eq_ignore_ascii_case(column)
+                        }
                     })
                     .map(|c| c.name.clone())
+                    .or_else(|| match (s, &info.rowid_key) {
+                        // The hidden rowid is not among the columns.
+                        (Source::Lite { column, .. }, Some(k))
+                            if ["rowid", "_rowid_", "oid"]
+                                .iter()
+                                .any(|a| column.eq_ignore_ascii_case(a)) =>
+                        {
+                            Some(k.clone())
+                        }
+                        _ => None,
+                    })
             })
             .collect();
         let mut key_positions = Vec::new();
@@ -741,6 +1014,37 @@ impl Pool {
                     },
                 ])
             }
+            Engine::Sqlite => {
+                let triggers = self
+                    .rows(
+                        "SELECT CAST(name AS TEXT), CAST(tbl_name AS TEXT) FROM sqlite_schema \
+                         WHERE type = 'trigger' ORDER BY name",
+                        vec![],
+                    )
+                    .await?;
+                Ok(vec![ObjectGroup {
+                    title: "Triggers",
+                    items: triggers
+                        .iter()
+                        .map(|r| Object {
+                            name: text(&r[0]),
+                            detail: format!("on {}", text(&r[1])),
+                            sql: format!(
+                                "SELECT sql FROM sqlite_schema WHERE type = 'trigger' AND name = {}",
+                                quote_literal(e, &text(&r[0]))
+                            ),
+                        })
+                        .collect(),
+                    templates: vec![(
+                        "Create trigger",
+                        format!(
+                            "CREATE TRIGGER {}\nAFTER INSERT ON {}\nBEGIN\n  SELECT 1;\nEND",
+                            q("new_trigger"),
+                            quote_ident(e, "table_name")
+                        ),
+                    )],
+                }])
+            }
             Engine::Mysql => {
                 let show = |r: &Vec<Cell>, kind: String| Object {
                     name: text(&r[0]),
@@ -801,15 +1105,21 @@ impl Pool {
 
 /// SQL templates for new tables and views.
 pub fn create_templates(e: Engine, schema: &str) -> [(&'static str, String); 2] {
+    let text = if e == Engine::Sqlite {
+        "text"
+    } else {
+        "varchar(255)"
+    };
     let id = match e {
         Engine::Postgres => "id bigint GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY",
         Engine::Mysql => "id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY",
+        Engine::Sqlite => "id INTEGER PRIMARY KEY AUTOINCREMENT",
     };
     [
         (
             "Create table",
             format!(
-                "CREATE TABLE {} (\n  {id},\n  name varchar(255) NOT NULL\n)",
+                "CREATE TABLE {} (\n  {id},\n  name {text} NOT NULL\n)",
                 qualified(e, schema, "new_table")
             ),
         ),
@@ -857,5 +1167,51 @@ mod tests {
         assert!(table_action_sql(Engine::Postgres, "optimize", "s", &two).is_err());
         assert!(table_action_sql(Engine::Postgres, "drop; --", "s", &two).is_err());
         assert!(table_action_sql(Engine::Mysql, "drop", "s", &[]).is_err());
+    }
+
+    #[test]
+    fn builds_sqlite_table_actions() {
+        let e = Engine::Sqlite;
+        let two = [t("a", "table"), t("v", "view"), t("b", "table")];
+        // One table per statement, views first, all in one transaction.
+        assert_eq!(
+            table_action_sql(e, "drop", "main", &two).unwrap(),
+            [
+                "BEGIN",
+                r#"DROP VIEW "main"."v""#,
+                r#"DROP TABLE "main"."a""#,
+                r#"DROP TABLE "main"."b""#,
+                "COMMIT"
+            ]
+        );
+        let tables = [t("a", "table"), t("we\"ird", "table")];
+        assert_eq!(
+            table_action_sql(e, "truncate", "main", &tables).unwrap(),
+            [
+                "BEGIN",
+                r#"DELETE FROM "main"."a""#,
+                r#"DELETE FROM "main"."we""ird""#,
+                "COMMIT"
+            ]
+        );
+        assert_eq!(
+            table_action_sql(e, "analyze", "main", &tables[..1]).unwrap(),
+            ["BEGIN", r#"ANALYZE "main"."a""#, "COMMIT"]
+        );
+        assert!(table_action_sql(e, "truncate", "main", &two).is_err());
+        assert!(table_action_sql(e, "vacuum", "main", &tables).is_err());
+        assert!(table_action_sql(e, "drop", "main", &[]).is_err());
+    }
+
+    #[test]
+    fn knows_binary_columns() {
+        let col = |t: &str| Column {
+            data_type: t.into(),
+            ..Column::default()
+        };
+        assert!(
+            col("BLOB").is_binary() && col("blob").is_binary() && col("varbinary(16)").is_binary()
+        );
+        assert!(!col("text").is_binary() && !col("any").is_binary());
     }
 }

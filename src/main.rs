@@ -2,7 +2,7 @@ use clap::Parser;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 
-/// Browse, query and edit PostgreSQL and MySQL databases in the browser.
+/// Browse, query and edit PostgreSQL, MySQL and SQLite databases in the browser.
 #[derive(Parser)]
 #[command(version, about)]
 struct Args {
