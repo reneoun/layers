@@ -17,6 +17,14 @@ pub struct Resp {
     pub status: StatusCode,
     pub location: Option<String>,
     pub body: String,
+    pub bytes: Vec<u8>,
+    pub headers: axum::http::HeaderMap,
+}
+
+impl Resp {
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.headers.get(name).and_then(|v| v.to_str().ok())
+    }
 }
 
 impl Client {
@@ -36,6 +44,7 @@ impl Client {
             self.cookie = Some(kv);
         }
         let status = resp.status();
+        let headers = resp.headers().clone();
         let location = resp
             .headers()
             .get(header::LOCATION)
@@ -52,6 +61,8 @@ impl Client {
             status,
             location,
             body,
+            bytes: bytes.to_vec(),
+            headers,
         }
     }
 

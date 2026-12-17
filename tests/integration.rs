@@ -31,6 +31,8 @@ fn conn_from_env(var: &str, engine: Engine) -> Option<ConnConfig> {
         path: None,
         create: false,
         read_only: false,
+        image_roots: Vec::new(),
+        show_remote_images: false,
     })
 }
 

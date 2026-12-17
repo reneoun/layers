@@ -10,7 +10,7 @@ use crate::sql::{self, Cond, Grid, Op};
 use crate::views::{self, Field, Frame, Here, RowForm, TableGrid, Workbench};
 use axum::body::{Body, Bytes};
 use axum::extract::{Extension, Path, RawQuery, State};
-use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header};
 use axum::response::{Html, IntoResponse, Redirect, Response};
 use std::sync::Arc;
 use std::time::Instant;
@@ -309,6 +309,48 @@ pub async fn asset(Path(name): Path<String>) -> Response {
     }
 }
 
+/// A picture named by a cell, from a folder the connection allows. Every
+/// failure is the same bare 404, so the response never says why or echoes the path.
+pub async fn image(
+    State(state): St,
+    Path(conn): Path<String>,
+    RawQuery(raw): RawQuery,
+) -> Response {
+    let not_found = || (StatusCode::NOT_FOUND, "Not found").into_response();
+    // Saved connections only: a session connection has no image_roots.
+    let Some(cfg) = state.connections.iter().find(|c| c.name == conn) else {
+        return not_found();
+    };
+    if cfg.image_roots.is_empty() {
+        return not_found();
+    }
+    let Some(value) = query(raw).get("path").map(str::to_string) else {
+        return not_found();
+    };
+    let roots = cfg.image_roots.clone();
+    let loaded = tokio::task::spawn_blocking(move || crate::images::load(&roots, &value))
+        .await
+        .ok()
+        .flatten();
+    let Some((kind, body)) = loaded else {
+        return not_found();
+    };
+    (
+        [
+            (header::CONTENT_TYPE, kind),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+            (header::CONTENT_SECURITY_POLICY, "default-src 'none'"),
+            (header::CACHE_CONTROL, "private, max-age=60"),
+            (
+                HeaderName::from_static("cross-origin-resource-policy"),
+                "same-origin",
+            ),
+        ],
+        body,
+    )
+        .into_response()
+}
+
 // ---- home, login, manual connections -------------------------------------
 
 pub async fn home(State(state): St, Extension(sid): Ext) -> Response {
@@ -412,6 +454,8 @@ pub async fn connect(State(state): St, Extension(sid): Extension<Sid>, body: Byt
         path: None,
         create: false,
         read_only: false,
+        image_roots: Vec::new(),
+        show_remote_images: false,
     };
     cfg.name = format!("{}@{}:{}", cfg.user, cfg.host(), cfg.port());
     // Try it before keeping it.

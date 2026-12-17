@@ -70,6 +70,14 @@ pub struct ConnConfig {
     /// SQLite: open the file read-only.
     #[serde(default)]
     pub read_only: bool,
+    /// Absolute folders image paths in cells may point into. Absent or empty
+    /// turns local image previews off for this connection.
+    #[serde(default)]
+    pub image_roots: Vec<PathBuf>,
+    /// Show `http(s)` image URLs in cells as pictures. The browser then
+    /// fetches them straight from the host named in the URL.
+    #[serde(default)]
+    pub show_remote_images: bool,
 }
 
 impl ConnConfig {
@@ -98,12 +106,25 @@ impl ConnConfig {
             path: Some(path.into()),
             create: false,
             read_only: false,
+            image_roots: Vec::new(),
+            show_remote_images: false,
         }
     }
 
     /// Check the keys that belong to the engine. Messages name keys, never values.
     fn validate(&self) -> Result<(), String> {
         let who = format!("connection {:?}", self.name);
+        for (i, root) in self.image_roots.iter().enumerate() {
+            if !root.is_absolute() {
+                return Err(format!("{who}: image_roots[{i}] must be an absolute path"));
+            }
+            if !root.exists() {
+                return Err(format!("{who}: image_roots[{i}] does not exist"));
+            }
+            if !root.is_dir() {
+                return Err(format!("{who}: image_roots[{i}] is not a directory"));
+            }
+        }
         if self.engine != Engine::Sqlite {
             for (key, set) in [
                 ("path", self.path.is_some()),
@@ -172,6 +193,8 @@ impl fmt::Debug for ConnConfig {
             .field("path", &self.path)
             .field("create", &self.create)
             .field("read_only", &self.read_only)
+            .field("image_roots", &self.image_roots)
+            .field("show_remote_images", &self.show_remote_images)
             .finish()
     }
 }
@@ -362,6 +385,46 @@ mod tests {
         }
         let e = parse("[[connection]]\nname='a'\nengine='mysql'\n").unwrap_err();
         assert!(e.contains("user is required"), "{e}");
+    }
+
+    #[test]
+    fn parses_image_settings() {
+        let dir = std::env::temp_dir();
+        let d = dir.display();
+        let c = &parse(&sqlite_block(&format!(
+            "path = '/x'\ncreate = true\nimage_roots = ['{d}']\nshow_remote_images = true"
+        )))
+        .unwrap()[0];
+        assert_eq!(c.image_roots, vec![dir.clone()]);
+        assert!(c.show_remote_images);
+        // Off unless asked for, for every engine.
+        let c = &parse("[[connection]]\nname='a'\nengine='pg'\nuser='u'\n").unwrap()[0];
+        assert!(c.image_roots.is_empty() && !c.show_remote_images);
+        let file = std::env::temp_dir().join(format!("layers-img-cfg-{}", std::process::id()));
+        std::fs::write(&file, b"x").unwrap();
+        let missing = dir.join("layers-no-such-dir-xyz");
+        for (value, expect) in [
+            (
+                "'relative/dir'".to_string(),
+                "image_roots[0] must be an absolute",
+            ),
+            (
+                format!("'{}'", missing.display()),
+                "image_roots[0] does not exist",
+            ),
+            (
+                format!("'{d}', '{}'", file.display()),
+                "image_roots[1] is not a directory",
+            ),
+        ] {
+            let text = format!(
+                "[[connection]]\nname='a'\nengine='pg'\nuser='u'\npassword='hunter2'\nimage_roots = [{value}]\n"
+            );
+            let e = parse(&text).unwrap_err();
+            assert!(e.contains(expect), "{value}: {e}");
+            assert!(!e.contains("hunter2"), "{e}");
+        }
+        std::fs::remove_file(&file).unwrap();
     }
 
     #[test]
