@@ -11,6 +11,7 @@ pub fn quote_ident(engine: Engine, ident: &str) -> String {
     match engine {
         Engine::Postgres => format!("\"{}\"", ident.replace('"', "\"\"")),
         Engine::Mysql => format!("`{}`", ident.replace('`', "``")),
+        Engine::Sqlite => format!("\"{}\"", ident.replace('"', "\"\"")),
     }
 }
 
@@ -27,13 +28,14 @@ pub fn qualified(engine: Engine, schema: &str, table: &str) -> String {
 /// `standard_conforming_strings` or `NO_BACKSLASH_ESCAPES` setting is.
 pub fn quote_literal(engine: Engine, value: &str) -> String {
     let quoted = value.replace('\'', "''");
-    if !value.contains('\\') {
+    // SQLite has no backslash escapes at all.
+    if !value.contains('\\') || engine == Engine::Sqlite {
         return format!("'{quoted}'");
     }
     let escaped = quoted.replace('\\', "\\\\");
     match engine {
         Engine::Postgres => format!("E'{escaped}'"),
-        Engine::Mysql => format!("'{escaped}'"),
+        Engine::Mysql | Engine::Sqlite => format!("'{escaped}'"),
     }
 }
 
@@ -42,6 +44,15 @@ pub fn as_text(engine: Engine, expr: &str) -> String {
     match engine {
         Engine::Postgres => format!("CAST({expr} AS text)"),
         Engine::Mysql => format!("CAST({expr} AS CHAR)"),
+        Engine::Sqlite => format!("CAST({expr} AS TEXT)"),
+    }
+}
+
+/// What to put before a statement to get its query plan.
+pub fn explain_prefix(engine: Engine) -> &'static str {
+    match engine {
+        Engine::Sqlite => "EXPLAIN QUERY PLAN ",
+        _ => "EXPLAIN ",
     }
 }
 
@@ -82,7 +93,7 @@ impl Params {
         match self.engine {
             Engine::Postgres if cast.is_empty() => format!("${}", self.next),
             Engine::Postgres => format!("CAST(${} AS {})", self.next, cast),
-            Engine::Mysql => "?".to_string(),
+            Engine::Mysql | Engine::Sqlite => "?".to_string(),
         }
     }
 }
@@ -173,13 +184,19 @@ impl Sink {
 fn where_clause(engine: Engine, columns: &[TypedCol], conds: &[Cond], sink: &mut Sink) -> String {
     let contains = |col: &str, value: &str, sink: &mut Sink| {
         format!(
-            "{} {} {}",
+            "{} {} {}{}",
             as_text(engine, &quote_ident(engine, col)),
             match engine {
                 Engine::Postgres => "ILIKE",
-                Engine::Mysql => "LIKE",
+                Engine::Mysql | Engine::Sqlite => "LIKE",
             },
-            sink.put(format!("%{}%", escape_like(value)), "")
+            sink.put(format!("%{}%", escape_like(value)), ""),
+            // SQLite's LIKE has no escape character unless it is named.
+            if engine == Engine::Sqlite {
+                " ESCAPE '\\'"
+            } else {
+                ""
+            }
         )
     };
     let parts: Vec<String> = conds
@@ -224,9 +241,22 @@ pub fn grid_select(
     columns: &[TypedCol],
     pk: &[String],
     g: &Grid,
+    show_hidden_key: bool,
 ) -> String {
+    // A key that is not a column (SQLite's rowid) has to be selected by name.
+    let hidden: Vec<String> = pk
+        .iter()
+        .filter(|_| show_hidden_key)
+        .filter(|k| !columns.iter().any(|c| &c.name == *k))
+        .map(|k| quote_ident(engine, k))
+        .collect();
+    let list = if hidden.is_empty() {
+        "*".to_string()
+    } else {
+        format!("{}, *", hidden.join(", "))
+    };
     let mut lines = vec![format!(
-        "SELECT * FROM {}",
+        "SELECT {list} FROM {}",
         qualified(engine, schema, table)
     )];
     let filter = where_clause(engine, columns, &g.conds, &mut Sink::Literal(engine));
@@ -372,6 +402,7 @@ pub fn insert(engine: Engine, schema: &str, table: &str, cols: &[TypedCol]) -> S
         return match engine {
             Engine::Postgres => format!("INSERT INTO {target} DEFAULT VALUES"),
             Engine::Mysql => format!("INSERT INTO {target} () VALUES ()"),
+            Engine::Sqlite => format!("INSERT INTO {target} DEFAULT VALUES"),
         };
     }
     let mut p = Params::new(engine);
@@ -397,7 +428,7 @@ pub fn delete(engine: Engine, schema: &str, table: &str, pk: &[TypedCol]) -> Str
 #[cfg(test)]
 mod tests {
     use super::*;
-    use Engine::{Mysql, Postgres};
+    use Engine::{Mysql, Postgres, Sqlite};
 
     fn tc(name: &str, cast: &str) -> TypedCol {
         TypedCol {
@@ -454,7 +485,7 @@ mod tests {
             ..Grid::default()
         };
         assert_eq!(
-            grid_select(Postgres, "public", "orders", &cols, &pk, &g),
+            grid_select(Postgres, "public", "orders", &cols, &pk, &g, true),
             r#"SELECT * FROM "public"."orders"
 ORDER BY "id"
 LIMIT 50"#
@@ -467,14 +498,14 @@ LIMIT 50"#
             cond("name", Op::NotNull, ""),
         ];
         assert_eq!(
-            grid_select(Postgres, "public", "orders", &cols, &pk, &g),
+            grid_select(Postgres, "public", "orders", &cols, &pk, &g, true),
             r#"SELECT * FROM "public"."orders"
 WHERE "id" > '5' AND (CAST("id" AS text) ILIKE E'%50\\%%' OR CAST("name" AS text) ILIKE E'%50\\%%') AND "name" IS NOT NULL
 ORDER BY "name" DESC, "id"
 LIMIT 50 OFFSET 100"#
         );
         assert_eq!(
-            grid_select(Mysql, "app", "v", &cols, &[], &Grid::default()),
+            grid_select(Mysql, "app", "v", &cols, &[], &Grid::default(), true),
             "SELECT * FROM `app`.`v`"
         );
     }
@@ -524,6 +555,73 @@ LIMIT 50 OFFSET 100"#
             ),
             r#"SELECT * FROM "s"."t" WHERE ("a" = '1' AND "b" = 'x''') ORDER BY "a", "b""#
         );
+    }
+
+    #[test]
+    fn builds_sqlite_sql() {
+        let cols = [tc("id", ""), tc("we\"ird", "")];
+        assert_eq!(quote_ident(Sqlite, "we\"ird"), "\"we\"\"ird\"");
+        assert_eq!(
+            quote_literal(Sqlite, r"a\'b"),
+            r"'a\''b'",
+            "no backslash escapes"
+        );
+        assert_eq!(as_text(Sqlite, "x"), "CAST(x AS TEXT)");
+        let g = Grid {
+            conds: vec![cond("", Op::Contains, "5%"), cond("id", Op::Gt, "3")],
+            sort: Some(("we\"ird".into(), false)),
+            page: 2,
+            limit: Some(10),
+        };
+        // A key that is not a column (rowid) is selected by name.
+        assert_eq!(
+            grid_select(Sqlite, "main", "t", &cols, &["rowid".into()], &g, true),
+            r#"SELECT "rowid", * FROM "main"."t"
+WHERE (CAST("id" AS TEXT) LIKE '%5\%%' ESCAPE '\' OR CAST("we""ird" AS TEXT) LIKE '%5\%%' ESCAPE '\') AND "id" > '3'
+ORDER BY "we""ird", "rowid"
+LIMIT 10 OFFSET 10"#
+        );
+        assert_eq!(
+            grid_select(
+                Sqlite,
+                "main",
+                "t",
+                &cols,
+                &["rowid".into()],
+                &Grid::default(),
+                false
+            ),
+            "SELECT * FROM \"main\".\"t\"\nORDER BY \"rowid\""
+        );
+        assert_eq!(
+            grid_select(
+                Sqlite,
+                "main",
+                "t",
+                &cols,
+                &["id".into()],
+                &Grid::default(),
+                true
+            ),
+            "SELECT * FROM \"main\".\"t\"\nORDER BY \"id\""
+        );
+        assert_eq!(
+            delete_matching(Sqlite, "main", "t", &cols, &[cond("id", Op::Eq, "5")]),
+            (
+                "DELETE FROM \"main\".\"t\" WHERE \"id\" = ?".into(),
+                vec![Some("5".into())]
+            )
+        );
+        assert_eq!(
+            update(Sqlite, "main", "t", &[tc("a", "")], &[tc("rowid", "")]),
+            "UPDATE \"main\".\"t\" SET \"a\" = ? WHERE \"rowid\" = ?"
+        );
+        assert_eq!(
+            insert(Sqlite, "main", "t", &[]),
+            "INSERT INTO \"main\".\"t\" DEFAULT VALUES"
+        );
+        assert_eq!(explain_prefix(Sqlite), "EXPLAIN QUERY PLAN ");
+        assert_eq!(explain_prefix(Mysql), "EXPLAIN ");
     }
 
     #[test]

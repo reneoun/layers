@@ -10,7 +10,8 @@ use futures_util::StreamExt;
 use sqlx::mysql::{MySqlColumn, MySqlConnectOptions, MySqlPool, MySqlSslMode};
 use sqlx::pool::PoolOptions;
 use sqlx::postgres::{PgColumn, PgConnectOptions, PgPool, PgSslMode};
-use sqlx::{AssertSqlSafe, Column as _, ColumnOrigin, Either, Row};
+use sqlx::sqlite::{SqliteColumn, SqliteConnectOptions, SqlitePool};
+use sqlx::{AssertSqlSafe, Column as _, ColumnOrigin, Either, Row, TypeInfo as _, ValueRef as _};
 use std::time::Duration;
 
 pub type Cell = Option<String>;
@@ -20,6 +21,8 @@ pub type Rows = Vec<Vec<Cell>>;
 pub enum Pool {
     Pg(PgPool),
     My(MySqlPool),
+    /// The flag says the file was opened read-only.
+    Lite(SqlitePool, bool),
 }
 
 macro_rules! on_pool {
@@ -27,8 +30,25 @@ macro_rules! on_pool {
         match $pool {
             Pool::Pg($p) => $body,
             Pool::My($p) => $body,
+            Pool::Lite($p, _) => $body,
         }
     };
+}
+
+/// SQLite keeps the type with each value, so it can say a value is a BLOB
+/// even when the column is declared otherwise.
+trait IsBlob {
+    fn is_blob(&self, _column: usize) -> bool {
+        false
+    }
+}
+impl IsBlob for sqlx::postgres::PgRow {}
+impl IsBlob for sqlx::mysql::MySqlRow {}
+impl IsBlob for sqlx::sqlite::SqliteRow {
+    fn is_blob(&self, column: usize) -> bool {
+        self.try_get_raw(column)
+            .is_ok_and(|v| v.type_info().name() == "BLOB")
+    }
 }
 
 /// Read every column of a row as text; binary data that is not UTF-8 becomes hex.
@@ -36,12 +56,20 @@ macro_rules! row_cells {
     ($row:expr) => {{
         let row = $row;
         (0..row.columns().len())
-            .map(|i| match row.try_get_unchecked::<Option<String>, _>(i) {
-                Ok(v) => v,
-                Err(_) => match row.try_get_unchecked::<Option<Vec<u8>>, _>(i) {
-                    Ok(v) => v.map(|b| hex(&b)),
-                    Err(e) => Some(format!("<undecodable: {e}>")),
-                },
+            .map(|i| {
+                let text = if row.is_blob(i) {
+                    Err(())
+                } else {
+                    row.try_get_unchecked::<Option<String>, _>(i)
+                        .map_err(|_| ())
+                };
+                match text {
+                    Ok(v) => v,
+                    Err(()) => match row.try_get_unchecked::<Option<Vec<u8>>, _>(i) {
+                        Ok(v) => v.map(|b| hex(&b)),
+                        Err(e) => Some(format!("<undecodable: {e}>")),
+                    },
+                }
             })
             .collect::<Vec<Cell>>()
     }};
@@ -92,6 +120,26 @@ impl Pool {
                 }
                 Pool::My(pool_options().connect_lazy_with(o))
             }
+            Engine::Sqlite => {
+                // config::parse has checked that a path is set.
+                let o = SqliteConnectOptions::new()
+                    .filename(cfg.path.clone().unwrap_or_default())
+                    .read_only(cfg.read_only)
+                    .create_if_missing(cfg.create)
+                    .foreign_keys(true);
+                Pool::Lite(pool_options().connect_lazy_with(o), cfg.read_only)
+            }
+        }
+    }
+
+    /// The error for a write on a connection opened read-only.
+    fn refuse_write(&self) -> Result<(), String> {
+        match self {
+            Pool::Lite(_, true) => Err(
+                "this connection is read-only (read_only = true in the config file); nothing was changed"
+                    .into(),
+            ),
+            _ => Ok(()),
         }
     }
 
@@ -99,6 +147,7 @@ impl Pool {
         match self {
             Pool::Pg(_) => Engine::Postgres,
             Pool::My(_) => Engine::Mysql,
+            Pool::Lite(..) => Engine::Sqlite,
         }
     }
 
@@ -124,6 +173,7 @@ impl Pool {
         min: u64,
         max: u64,
     ) -> Result<u64, String> {
+        self.refuse_write()?;
         on_pool!(self, p => {
             let mut tx = p.begin().await.map_err(err)?;
             let mut q = sqlx::query(AssertSqlSafe(sql));
@@ -146,6 +196,7 @@ impl Pool {
     /// Run the same write once per key in one transaction. Every run must
     /// affect exactly one row; otherwise everything is rolled back.
     pub async fn write_each(&self, sql: &str, keys: Vec<Vec<Cell>>) -> Result<u64, String> {
+        self.refuse_write()?;
         on_pool!(self, p => {
             let mut tx = p.begin().await.map_err(err)?;
             let mut done = 0;
@@ -334,6 +385,8 @@ pub enum Source {
     Pg { table: u32, column: i16 },
     /// `schema.table` and the column's own name.
     My { table: String, column: String },
+    /// Table name and the column's own name.
+    Lite { table: String, column: String },
 }
 
 impl Source {
@@ -341,6 +394,7 @@ impl Source {
         match (self, other) {
             (Source::Pg { table: a, .. }, Source::Pg { table: b, .. }) => a == b,
             (Source::My { table: a, .. }, Source::My { table: b, .. }) => a == b,
+            (Source::Lite { table: a, .. }, Source::Lite { table: b, .. }) => a == b,
             _ => false,
         }
     }
@@ -371,6 +425,18 @@ impl HasSource for MySqlColumn {
     }
 }
 
+impl HasSource for SqliteColumn {
+    fn source(&self) -> Option<Source> {
+        match self.origin() {
+            ColumnOrigin::Table(t) => Some(Source::Lite {
+                table: t.table.to_string(),
+                column: t.name.to_string(),
+            }),
+            _ => None,
+        }
+    }
+}
+
 /// How to run a script.
 #[derive(Clone, Debug, Default)]
 pub struct Scope {
@@ -393,7 +459,15 @@ impl Scope {
             _ => {}
         }
         if self.read_only {
-            v.push("START TRANSACTION READ ONLY".to_string());
+            v.push(
+                match e {
+                    // SQLite has no read-only transactions; this refuses writes
+                    // on the connection, which is closed after the script.
+                    Engine::Sqlite => "PRAGMA query_only = ON",
+                    _ => "START TRANSACTION READ ONLY",
+                }
+                .to_string(),
+            );
         }
         v
     }

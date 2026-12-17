@@ -286,10 +286,13 @@ pub fn layout(f: &Frame, body: Markup) -> Markup {
                         }
                     }
                     span.spacer {}
+                    @if here.is_some_and(|h| h.cfg.read_only) {
+                        span.badge title="Opened with read_only = true: nothing can be changed" { "read-only" }
+                    }
                     @if here.is_some() {
                         button.icon #library-open type="button" title="SQL library" aria-label="SQL library" { (icon(I_BOOK)) }
                     }
-                    @if here.is_some_and(|h| h.db.is_some()) {
+                    @if here.is_some_and(|h| h.db.is_some() && h.cfg.engine != Engine::Sqlite) {
                         button.icon #connect-open type="button" title="Connect from a terminal or AI agent"
                             aria-label="Connect from a terminal or AI agent" { (icon(I_PLUG)) }
                     }
@@ -322,16 +325,18 @@ fn connect_panel(h: &Here) -> Markup {
         Engine::Mysql if h.version.to_lowercase().contains("maria") => "MariaDB",
         Engine::Mysql => "MySQL",
         Engine::Postgres => "PostgreSQL",
+        // A file has no host, user or password to hand to other tools.
+        Engine::Sqlite => return html! {},
     };
     let version = h.version.split([' ', '-']).next().unwrap_or_default();
     html! {
-        dialog #connect aria-label="Connect" data-engine=(engine) data-version=(version) data-host=(h.cfg.host)
+        dialog #connect aria-label="Connect" data-engine=(engine) data-version=(version) data-host=(h.cfg.host())
             data-port=(h.cfg.port()) data-db=(db) data-user=(h.cfg.user) data-schema=[h.schema.as_ref().filter(|_| h.postgres())]
             data-name=(h.cfg.name) {
             header { h2 { "Connect" } button.icon type="button" data-close aria-label="Close" { "×" } }
             dl.facts {
                 div { dt { "Server" } dd { (engine) " " (version) } }
-                div { dt { "Host" } dd { (h.cfg.host) } }
+                div { dt { "Host" } dd { (h.cfg.host()) } }
                 div { dt { "Port" } dd { (h.cfg.port()) } }
                 div { dt { "Database" } dd { (db) } }
                 div { dt { "User" } dd { (h.cfg.user) } }
@@ -430,7 +435,11 @@ pub fn home(
                     li { a.card.link href=(conn_path(&c.name)) {
                         strong { (c.name) }
                         span.muted { (c.engine.label()) @if let Some(db) = &c.database { " · " (db) } }
-                        span.muted.small { (c.user) "@" (c.host) ":" (c.port()) }
+                        @if let Some(path) = &c.path {
+                            span.muted.small { (path.display().to_string()) @if c.read_only { " · read-only" } }
+                        } @else {
+                            span.muted.small { (c.user) "@" (c.host()) ":" (c.port()) }
+                        }
                     } }
                 }
                 @for (id, c) in manual {
@@ -461,7 +470,7 @@ pub fn home(
                     label { "Database" input name="database" placeholder="optional"; }
                     div.full { button type="submit" { "Connect" } }
                 }
-                p.muted.small { "Kept in server memory for this browser session only, never written to disk." }
+                p.muted.small { "Kept in server memory for this browser session only, never written to disk. SQLite files are added in the config file." }
             }
         },
     )
@@ -633,6 +642,13 @@ pub fn structure(f: &Frame, h: &Here, info: &TableInfo) -> Markup {
         f,
         html! {
             (title(h, "structure"))
+            @if let Some(key) = &info.rowid_key {
+                p.muted.small {
+                    "This table has no primary key, so its rows are addressed by the hidden "
+                    code { (key) }
+                    " column. SQLite can renumber it when the database is vacuumed."
+                }
+            }
             div.scroll.fit tabindex="0" role="region" aria-label="Columns" {
                 table.grid {
                     thead { tr { th { "Column" } th { "Keys" } th { "Type" } th { "Null" } th { "Default" } th { "Extra" } } }
@@ -812,6 +828,7 @@ fn filter_form(h: &Here, g: &TableGrid) -> Markup {
 }
 
 fn is_number(t: &str) -> bool {
+    let t = &t.to_ascii_lowercase();
     [
         "int",
         "bigint",
@@ -1120,7 +1137,7 @@ pub fn row_form(f: &Frame, h: &Here, r: &RowForm) -> Markup {
                                     }
                                 }
                                 td {
-                                    @if d.value.len() > 80 || d.value.contains('\n') || c.data_type.contains("text") || c.data_type.contains("json") {
+                                    @if d.value.len() > 80 || d.value.contains('\n') || c.data_type.to_ascii_lowercase().contains("text") || c.data_type.contains("json") {
                                         textarea id=(id) name=(format!("v.{i}")) rows="3" { "\n" (d.value) }
                                     } @else {
                                         input id=(id) name=(format!("v.{i}")) value=(d.value) autocomplete="off";

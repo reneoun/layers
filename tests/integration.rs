@@ -8,9 +8,10 @@
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode, header};
-use http_body_util::BodyExt;
 use layers::config::{ConnConfig, Engine};
 use layers::db::{Pool, Scope};
+mod common;
+use common::{Client, app_for};
 use tower::ServiceExt;
 
 fn conn_from_env(var: &str, engine: Engine) -> Option<ConnConfig> {
@@ -27,98 +28,10 @@ fn conn_from_env(var: &str, engine: Engine) -> Option<ConnConfig> {
         user: user.into(),
         password: password.into(),
         database: Some(db.into()),
+        path: None,
+        create: false,
+        read_only: false,
     })
-}
-
-struct Client {
-    app: axum::Router,
-    cookie: Option<String>,
-    csrf: String,
-}
-
-struct Resp {
-    status: StatusCode,
-    location: Option<String>,
-    body: String,
-}
-
-impl Client {
-    fn new(app: axum::Router) -> Client {
-        Client {
-            app,
-            cookie: None,
-            csrf: String::new(),
-        }
-    }
-
-    async fn send(&mut self, req: Request<Body>) -> Resp {
-        let resp = self.app.clone().oneshot(req).await.unwrap();
-        if let Some(c) = resp.headers().get(header::SET_COOKIE) {
-            let c = c.to_str().unwrap();
-            let kv = c.split(';').next().unwrap().to_string();
-            self.cookie = Some(kv);
-        }
-        let status = resp.status();
-        let location = resp
-            .headers()
-            .get(header::LOCATION)
-            .map(|v| v.to_str().unwrap().to_string());
-        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
-        let body = String::from_utf8_lossy(&bytes).into_owned();
-        if let Some(c) = regex::Regex::new(r#"name="_csrf" value="([0-9a-f]+)""#)
-            .unwrap()
-            .captures(&body)
-        {
-            self.csrf = c[1].to_string();
-        }
-        Resp {
-            status,
-            location,
-            body,
-        }
-    }
-
-    fn req(&self, method: &str, uri: &str) -> axum::http::request::Builder {
-        let mut b = Request::builder()
-            .method(method)
-            .uri(uri)
-            .header(header::HOST, "localhost:7290");
-        if let Some(c) = &self.cookie {
-            b = b.header(header::COOKIE, c);
-        }
-        b
-    }
-
-    async fn get(&mut self, uri: &str) -> Resp {
-        let r = self.req("GET", uri).body(Body::empty()).unwrap();
-        self.send(r).await
-    }
-
-    /// POST a form; the CSRF token is added unless `with_csrf` is false.
-    async fn post(&mut self, uri: &str, pairs: &[(&str, &str)], with_csrf: bool) -> Resp {
-        let mut s = form_urlencoded::Serializer::new(String::new());
-        if with_csrf {
-            s.append_pair("_csrf", &self.csrf.clone());
-        }
-        for (k, v) in pairs {
-            s.append_pair(k, v);
-        }
-        let r = self
-            .req("POST", uri)
-            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
-            .body(Body::from(s.finish()))
-            .unwrap();
-        self.send(r).await
-    }
-}
-
-fn app_for(cfg: &ConnConfig, token: Option<&str>) -> axum::Router {
-    let state = layers::AppState::new(
-        vec![cfg.clone()],
-        token.map(str::to_string),
-        Some(layers::loopback_hosts()),
-    );
-    layers::app(state)
 }
 
 async fn setup(pool: &Pool, e: Engine) {
@@ -163,6 +76,7 @@ line2'), ('zulu', NULL, 'x');
             INSERT INTO layers_t_nopk VALUES (7);
             "#
         }
+        Engine::Sqlite => unreachable!("SQLite has its own tests in sqlite.rs"),
     };
     let out = pool.script(&Scope::default(), script.to_string(), 10).await;
     assert!(out.error.is_none(), "setup failed: {:?}", out.error);
@@ -173,6 +87,7 @@ async fn scalar(pool: &Pool, sql: &str) -> Option<String> {
     let cast = match e {
         Engine::Postgres => format!("SELECT CAST(({sql}) AS text)"),
         Engine::Mysql => format!("SELECT CAST(({sql}) AS CHAR)"),
+        Engine::Sqlite => unreachable!("SQLite has its own tests in sqlite.rs"),
     };
     pool.rows(cast, vec![]).await.unwrap()[0][0].clone()
 }
@@ -196,6 +111,7 @@ async fn rows(c: &mut Client, pool: &Pool, base: &str, e: Engine) {
     let seed = match e {
         Engine::Postgres => seed.to_string(),
         Engine::Mysql => seed.replace('\\', "\\\\"),
+        Engine::Sqlite => unreachable!("SQLite has its own tests in sqlite.rs"),
     };
     run(pool, &seed).await;
     let t = format!("{base}/layers_t_pair");
@@ -414,6 +330,7 @@ async fn tables(c: &mut Client, pool: &Pool, base: &str, e: Engine) {
     let maintain: &[&str] = match e {
         Engine::Postgres => &["analyze", "vacuum"],
         Engine::Mysql => &["analyze", "optimize", "check"],
+        Engine::Sqlite => unreachable!("SQLite has its own tests in sqlite.rs"),
     };
     for a in maintain {
         let r = c
@@ -516,6 +433,7 @@ async fn tables(c: &mut Client, pool: &Pool, base: &str, e: Engine) {
         Engine::Postgres => "DROP FUNCTION IF EXISTS layers_t_fn; DROP SEQUENCE IF EXISTS layers_t_seq; DROP TYPE IF EXISTS layers_t_type; \
             CREATE FUNCTION layers_t_fn(x int) RETURNS int LANGUAGE sql AS 'SELECT x'; CREATE SEQUENCE layers_t_seq; CREATE TYPE layers_t_type AS ENUM ('a')",
         Engine::Mysql => "DROP PROCEDURE IF EXISTS layers_t_fn; CREATE PROCEDURE layers_t_fn() SELECT 1",
+        Engine::Sqlite => unreachable!("SQLite has its own tests in sqlite.rs"),
     }).await;
     let r = c.get(base).await;
     assert!(r.body.contains("layers_t_fn"), "{}", r.body);
@@ -553,6 +471,7 @@ async fn suite(cfg: ConnConfig) {
     let schema = match e {
         Engine::Postgres => "public".to_string(),
         Engine::Mysql => db.clone(),
+        Engine::Sqlite => unreachable!("SQLite has its own tests in sqlite.rs"),
     };
     let r = c.get(&format!("/c/t/{db}")).await;
     assert_eq!(r.location, Some(format!("/c/t/{db}/{schema}")));
@@ -587,6 +506,7 @@ async fn suite(cfg: ConnConfig) {
     let order = match e {
         Engine::Postgres => "ORDER BY &quot;id&quot;",
         Engine::Mysql => "ORDER BY `id`",
+        Engine::Sqlite => unreachable!("SQLite has its own tests in sqlite.rs"),
     };
     assert!(r.body.contains(order), "editor holds the query: {}", r.body);
     assert!(r.body.contains("class=\"null\""), "NULL rendered");
@@ -782,6 +702,7 @@ async fn suite(cfg: ConnConfig) {
     let weird = match e {
         Engine::Postgres => "layers_t%20we%22ird",
         Engine::Mysql => "layers_t%20we%60ird",
+        Engine::Sqlite => unreachable!("SQLite has its own tests in sqlite.rs"),
     };
     let r = c.get(&format!("{base}/{weird}/data")).await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.body);
@@ -878,6 +799,7 @@ async fn suite(cfg: ConnConfig) {
             match e {
                 Engine::Postgres => "DROP TABLE layers_t, \"layers_t we\"\"ird\", layers_t_nopk",
                 Engine::Mysql => "DROP TABLE layers_t, `layers_t we``ird`, layers_t_nopk",
+                Engine::Sqlite => unreachable!("SQLite has its own tests in sqlite.rs"),
             }
             .to_string(),
             1,

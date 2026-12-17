@@ -2,7 +2,7 @@
 
 **Bring your own database: browse, query, personalise.**
 
-A small, fast database admin UI for PostgreSQL and MySQL/MariaDB. One Rust
+A small, fast database admin UI for PostgreSQL, MySQL/MariaDB and SQLite. One Rust
 binary serves a web page on your own machine: look through tables, edit rows,
 run SQL, export CSV.
 
@@ -54,7 +54,9 @@ Steps:
    leave it as it is and go to step 5. Otherwise create it empty with mode 600
    in a folder with mode 700.
 4. Ask me for the engine, host, port, user and database name, but not for the
-   password. Write one block per connection:
+   password. For a SQLite file ask for the absolute path instead (no host,
+   user or password), and whether to open it read-only. Write one block per
+   connection:
 
      [[connection]]
      name = "my-database"
@@ -65,8 +67,16 @@ Steps:
      password = 'change-me'
      database = "app"
 
-   Then ask me to replace change-me in the file, keeping the single quotes,
-   and wait until I say it is done.
+   SQLite needs only the file, which must already exist:
+
+     [[connection]]
+     name = "my-file"
+     engine = "sqlite"
+     path = "/absolute/path/to/file.db"
+     read_only = true           # optional: open it so nothing can be changed
+
+   Then, for PostgreSQL and MySQL, ask me to replace change-me in the file,
+   keeping the single quotes, and wait until I say it is done.
 5. Start it in the background so that it keeps running:
    `layers --config ~/.config/layers/connections.toml`
    It reads the file only at startup. Restart it after every change.
@@ -106,14 +116,24 @@ You need [Rust](https://rustup.rs) 1.94 or newer and a C compiler (`cc`).
    database = "app"
    ```
 
+   For a SQLite file, use a path instead of host, user and password:
+
+   ```toml
+   [[connection]]
+   name = "my-file"
+   engine = "sqlite"
+   path = "/home/me/data/app.db"
+   ```
+
 4. Start layers and open <http://127.0.0.1:7290>.
 
    ```sh
    layers --config ~/.config/layers/connections.toml
    ```
 
-Only want a quick look? Run `layers` without a config file and fill in the form
-on the start page. To update, run the install command again.
+Only want a quick look at a server? Run `layers` without a config file and fill
+in the form on the start page. SQLite files are added in the config file only.
+To update, run the install command again.
 
 ## Features
 
@@ -129,7 +149,7 @@ on the start page. To update, run the install command again.
   actions: analyze, vacuum or optimize, truncate, drop. Destructive ones name
   the tables and ask first.
 - **Structure**: columns with key and type badges, indexes, foreign keys,
-  routines, events, sequences and types.
+  routines, events, sequences and types (triggers for SQLite).
 
 ### Query
 
@@ -157,6 +177,31 @@ on the start page. To update, run the install command again.
 - **CSV export** of tables, selected rows and query results. Table and query
   exports stream, so large tables do not fill memory.
 
+### SQLite files
+
+Add a connection with `engine = "sqlite"` and the file's `path`. It works like
+the other engines: browse, sort, filter, edit, run SQL, export CSV. Things that
+are different:
+
+- **One database**, called `main`. SQLite's own `sqlite_*` tables are hidden.
+- **Row keys**: rows are edited and deleted by primary key. A table without
+  one is addressed by its hidden `rowid`, which the grid then shows as an extra
+  first column. SQLite can renumber a rowid when the file is vacuumed, so layers
+  checks that exactly one row matches before it writes. `WITHOUT ROWID` tables
+  always have a primary key.
+- **Dynamic types**: SQLite keeps the type with each value. Values show as
+  text, `NULL` as `NULL`, and a BLOB as `0x…` hex. Text typed into a column is
+  stored the way SQLite's column affinity decides (`'42'` in an `INTEGER`
+  column becomes the number 42). BLOB columns are not edited in the form; use
+  SQL.
+- **Read-only**: `read_only = true` opens the file with `mode=ro`, so every write
+  fails, including from the SQL editor. The page shows a "read-only" badge.
+  Without it, the SQL page's read-only box sets `PRAGMA query_only` for that run.
+- **Files are not created by accident**: a `path` that does not exist is an
+  error. Set `create = true` to let layers make a new empty database.
+- **Table actions**: Analyze, Empty (`DELETE FROM`) and Drop. The Connect panel
+  for other tools is not offered, since a file has no host or password.
+
 ### Connect other tools
 
 ![Connect panel with a shell command that writes an env file and a prompt for a coding agent](docs/screenshots/connect.png)
@@ -179,12 +224,15 @@ Saved connections live in a TOML file with one `[[connection]]` block each. See
 | Key | Required | Default | Meaning |
 | --- | --- | --- | --- |
 | `name` | yes | | Shown in the UI and used in URLs. Must be unique and not start with `~` |
-| `engine` | yes | | `"postgres"` or `"mysql"` (also for MariaDB) |
+| `engine` | yes | | `"postgres"`, `"mysql"` (also for MariaDB) or `"sqlite"` |
 | `host` | no | `127.0.0.1` | Server address |
 | `port` | no | `5432` / `3306` | Server port |
 | `user` | yes | | Database user |
 | `password` | no | empty | Use single quotes, so special characters stay as they are |
 | `database` | no | `postgres` / none | Database to open first |
+| `path` | SQLite | | Absolute path of the database file. Replaces host, port, user, password and database, which are not allowed with SQLite |
+| `read_only` | no | `false` | SQLite: open the file read-only (`mode=ro`) |
+| `create` | no | `false` | SQLite: create the file if it is missing. Cannot be combined with `read_only` |
 
 layers reads the file at startup. Restart it after a change.
 
@@ -217,6 +265,14 @@ Treat it like a database client with a web front end.
   filter columns are checked against the real column list.
 - **Content Security Policy**: no inline scripts or styles, no third-party
   requests, framing denied.
+- **SQLite files** are opened by layers with your own user's permissions, so
+  layers can read and change any file you can. The config file is the only
+  place that names a file: the start page form cannot open one, so a web page
+  cannot point layers at an arbitrary path. Paths must be absolute and must
+  exist unless you set `create = true`. In the SQL editor, `ATTACH DATABASE`
+  can open or create other files, as it can in any SQLite shell. Use
+  `read_only = true` for files you only want to look at. layers still listens
+  on 127.0.0.1 only.
 - **Passwords** are never logged or shown. Connections opened from the form
   are kept in memory only. The server never sends a stored password to the
   browser. Keep your config file private (`chmod 600`; layers
@@ -248,14 +304,18 @@ LAYERS_TEST_MYSQL=tester:testpw@127.0.0.1:53307/app \
 cargo test
 ```
 
+The SQLite tests need no server: they create a temporary file, so plain
+`cargo test` always runs them.
+
 CI runs `cargo fmt --check`, `cargo clippy -D warnings` and all tests against
 PostgreSQL 18 and MySQL 8.4.
 
 How it works, briefly: axum serves server-rendered HTML (maud) with a little
 vanilla JS. sqlx talks to the databases. Values are read back as text, so any
-column type displays without per-type code. `src/catalog.rs` decides whether a
-result row can be edited: the SQL must be a plain SELECT from one table, and the
-server's own column metadata must say the same.
+column type displays without per-type code (SQLite BLOBs as hex).
+`src/catalog.rs` decides whether a result row can be edited: the SQL must be a
+plain SELECT from one table, and the server's own column metadata must say the
+same.
 
 ## Roadmap
 
@@ -269,7 +329,6 @@ Planned, **not built yet**:
 - CSV import, and export as SQL or JSON.
 - Editing several rows at once.
 - Moving and copying tables between databases.
-- SQLite support.
 - Prebuilt binaries and a Docker image.
 
 Ideas and pull requests are welcome.

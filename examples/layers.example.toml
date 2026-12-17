@@ -5,7 +5,7 @@
 
 [[connection]]
 name = "local-postgres"      # shown in the UI and used in URLs
-engine = "postgres"          # "postgres" or "mysql" (MariaDB works too)
+engine = "postgres"          # "postgres", "mysql" (MariaDB works too) or "sqlite"
 host = "127.0.0.1"
 port = 5432                  # optional; defaults to 5432 / 3306
 user = "app"
@@ -18,3 +18,11 @@ engine = "mysql"
 host = "127.0.0.1"
 user = "app"
 password = 'change-me'
+
+[[connection]]
+name = "local-file"
+engine = "sqlite"
+path = "/home/me/data/app.db"   # absolute path of the file; no host, user or password
+# read_only = true              # open it with mode=ro: nothing can be changed
+# create = true                 # make the file if it does not exist (off by default,
+#                               # so a mistyped path is an error, not a new empty database)
