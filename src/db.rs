@@ -4,12 +4,13 @@
 //! in SQL; scripts use the text protocol, where every value already is text.
 
 use crate::config::{ConnConfig, Engine};
-use crate::sql::{self, Filter, TypedCol, as_text, qualified};
+use crate::sql;
 use futures_util::StreamExt;
-use sqlx::mysql::{MySqlConnectOptions, MySqlPool, MySqlSslMode};
+
+use sqlx::mysql::{MySqlColumn, MySqlConnectOptions, MySqlPool, MySqlSslMode};
 use sqlx::pool::PoolOptions;
-use sqlx::postgres::{PgConnectOptions, PgPool, PgSslMode};
-use sqlx::{AssertSqlSafe, Column as _, Either, Row};
+use sqlx::postgres::{PgColumn, PgConnectOptions, PgPool, PgSslMode};
+use sqlx::{AssertSqlSafe, Column as _, ColumnOrigin, Either, Row};
 use std::time::Duration;
 
 pub type Cell = Option<String>;
@@ -103,9 +104,9 @@ impl Pool {
 
     /// Run a prepared query and return all rows as text.
     /// Every selected column must already be text (see [`sql::as_text`]).
-    pub async fn rows(&self, sql: String, params: Vec<Cell>) -> Result<Rows, String> {
+    pub async fn rows(&self, sql: impl Into<String>, params: Vec<Cell>) -> Result<Rows, String> {
         on_pool!(self, p => {
-            let mut q = sqlx::query(AssertSqlSafe(sql));
+            let mut q = sqlx::query(AssertSqlSafe(sql.into()));
             for v in params {
                 q = q.bind(v);
             }
@@ -142,295 +143,44 @@ impl Pool {
         })
     }
 
-    // ---- catalog --------------------------------------------------------
-
-    /// Databases (PostgreSQL) or schemas (MySQL) on the server.
-    pub async fn databases(&self) -> Result<Vec<String>, String> {
-        let q = match self.engine() {
-            Engine::Postgres => {
-                "SELECT datname::text FROM pg_database WHERE datallowconn AND NOT datistemplate ORDER BY 1"
-            }
-            Engine::Mysql => {
-                "SELECT CAST(SCHEMA_NAME AS CHAR) FROM information_schema.SCHEMATA ORDER BY 1"
-            }
-        };
-        Ok(first_col(self.rows(q.to_string(), vec![]).await?))
-    }
-
-    /// Schemas inside the connected PostgreSQL database, `public` first.
-    pub async fn schemas(&self) -> Result<Vec<String>, String> {
-        let q = "SELECT nspname::text FROM pg_namespace \
-                 WHERE nspname !~ '^pg_' AND nspname <> 'information_schema' \
-                 ORDER BY nspname <> 'public', 1";
-        Ok(first_col(self.rows(q.to_string(), vec![]).await?))
-    }
-
-    pub async fn tables(&self, schema: &str) -> Result<Vec<TableEntry>, String> {
-        let e = self.engine();
-        let q = match e {
-            Engine::Postgres => {
-                "SELECT c.relname::text, \
-                   CASE c.relkind WHEN 'r' THEN 'table' WHEN 'p' THEN 'table' WHEN 'v' THEN 'view' \
-                     WHEN 'm' THEN 'materialized view' WHEN 'f' THEN 'foreign table' END, \
-                   CASE WHEN c.reltuples < 0 THEN NULL ELSE c.reltuples::bigint END::text \
-                 FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace \
-                 WHERE n.nspname = $1 AND c.relkind IN ('r','p','v','m','f') AND NOT c.relispartition \
-                 ORDER BY 1"
-            }
-            Engine::Mysql => {
-                "SELECT CAST(TABLE_NAME AS CHAR), \
-                   CAST(CASE TABLE_TYPE WHEN 'VIEW' THEN 'view' ELSE 'table' END AS CHAR), \
-                   CAST(TABLE_ROWS AS CHAR) \
-                 FROM information_schema.TABLES WHERE TABLE_SCHEMA = ? ORDER BY 1"
-            }
-        };
-        let rows = self
-            .rows(q.to_string(), vec![Some(schema.to_string())])
-            .await?;
-        let mut out = Vec::new();
-        for r in rows {
-            let name = r[0].clone().unwrap_or_default();
-            let kind = r[1].clone().unwrap_or_default();
-            let estimate = r[2].as_deref().and_then(|s| s.parse::<i64>().ok());
-            out.push(TableEntry {
-                name,
-                kind,
-                rows: estimate,
-                exact: false,
-            });
-        }
-        // Estimates are poor for small or freshly loaded tables: count those exactly.
-        for t in out.iter_mut().take(300) {
-            if t.kind == "table" && t.rows.unwrap_or(0) < 20_000 {
-                let q = format!(
-                    "SELECT {} FROM {}",
-                    as_text(e, "COUNT(*)"),
-                    qualified(e, schema, &t.name)
-                );
-                if let Ok(r) = self.rows(q, vec![]).await
-                    && let Some(n) = r
-                        .first()
-                        .and_then(|r| r[0].as_deref())
-                        .and_then(|s| s.parse().ok())
-                {
-                    t.rows = Some(n);
-                    t.exact = true;
+    /// Run the same write once per key in one transaction. Every run must
+    /// affect exactly one row; otherwise everything is rolled back.
+    pub async fn write_each(&self, sql: &str, keys: Vec<Vec<Cell>>) -> Result<u64, String> {
+        on_pool!(self, p => {
+            let mut tx = p.begin().await.map_err(err)?;
+            let mut done = 0;
+            for key in keys {
+                let label = key.iter().flatten().cloned().collect::<Vec<_>>().join(", ");
+                let mut q = sqlx::query(AssertSqlSafe(sql.to_string()));
+                for v in key {
+                    q = q.bind(v);
+                }
+                let res = q.execute(&mut *tx).await.map_err(err);
+                match res.map(|r| r.rows_affected()) {
+                    Ok(1) => done += 1,
+                    other => {
+                        let _ = tx.rollback().await;
+                        let why = match other {
+                            Ok(n) => format!("it matches {n} rows, not 1"),
+                            Err(e) => e,
+                        };
+                        return Err(format!("Row {label}: {why}. Nothing was changed."));
+                    }
                 }
             }
-        }
-        Ok(out)
-    }
-
-    pub async fn table_info(&self, schema: &str, table: &str) -> Result<TableInfo, String> {
-        let s = Some(schema.to_string());
-        let t = Some(table.to_string());
-        let st = vec![s.clone(), t.clone()];
-        let mut info = TableInfo::default();
-        match self.engine() {
-            Engine::Postgres => {
-                let cols = self
-                    .rows(
-                        "SELECT a.attname::text, format_type(a.atttypid, a.atttypmod), \
-                           (NOT a.attnotnull)::text, pg_get_expr(d.adbin, d.adrelid), \
-                           CASE WHEN a.attidentity <> '' THEN 'identity' \
-                                WHEN a.attgenerated <> '' THEN 'generated' ELSE '' END \
-                         FROM pg_attribute a \
-                         JOIN pg_class c ON c.oid = a.attrelid \
-                         JOIN pg_namespace n ON n.oid = c.relnamespace \
-                         LEFT JOIN pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum \
-                         WHERE n.nspname = $1 AND c.relname = $2 AND a.attnum > 0 AND NOT a.attisdropped \
-                         ORDER BY a.attnum"
-                            .into(),
-                        st.clone(),
-                    )
-                    .await?;
-                info.columns = cols
-                    .into_iter()
-                    .map(|r| Column {
-                        name: r[0].clone().unwrap_or_default(),
-                        cast: r[1].clone().unwrap_or_default(),
-                        data_type: r[1].clone().unwrap_or_default(),
-                        nullable: r[2].as_deref() == Some("true"),
-                        default: r[3].clone(),
-                        extra: r[4].clone().unwrap_or_default(),
-                    })
-                    .collect();
-                if info.columns.is_empty() {
-                    return Ok(info);
-                }
-                let rel = "(SELECT c.oid FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace \
-                           WHERE n.nspname = $1 AND c.relname = $2)";
-                info.primary_key = first_col(
-                    self.rows(
-                        format!(
-                            "SELECT a.attname::text FROM pg_index i \
-                             JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = ANY(i.indkey) \
-                             WHERE i.indrelid = {rel} AND i.indisprimary \
-                             ORDER BY array_position(i.indkey::int2[], a.attnum)"
-                        ),
-                        st.clone(),
-                    )
-                    .await?,
-                );
-                info.indexes = self
-                    .rows(
-                        format!(
-                            "SELECT ic.relname::text, pg_get_indexdef(i.indexrelid), \
-                               i.indisunique::text, i.indisprimary::text \
-                             FROM pg_index i JOIN pg_class ic ON ic.oid = i.indexrelid \
-                             WHERE i.indrelid = {rel} ORDER BY i.indisprimary DESC, 1"
-                        ),
-                        st.clone(),
-                    )
-                    .await?
-                    .into_iter()
-                    .map(|r| Index {
-                        name: r[0].clone().unwrap_or_default(),
-                        definition: r[1].clone().unwrap_or_default(),
-                        unique: r[2].as_deref() == Some("true"),
-                        primary: r[3].as_deref() == Some("true"),
-                    })
-                    .collect();
-                info.foreign_keys = self
-                    .rows(
-                        format!(
-                            "SELECT conname::text, pg_get_constraintdef(oid) FROM pg_constraint \
-                             WHERE conrelid = {rel} AND contype = 'f' ORDER BY 1"
-                        ),
-                        st,
-                    )
-                    .await?
-                    .into_iter()
-                    .map(|r| ForeignKey {
-                        name: r[0].clone().unwrap_or_default(),
-                        definition: r[1].clone().unwrap_or_default(),
-                    })
-                    .collect();
-            }
-            Engine::Mysql => {
-                let cols = self
-                    .rows(
-                        "SELECT CAST(COLUMN_NAME AS CHAR), CAST(COLUMN_TYPE AS CHAR), \
-                           CAST(IS_NULLABLE AS CHAR), CAST(COLUMN_DEFAULT AS CHAR), CAST(EXTRA AS CHAR) \
-                         FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? \
-                         ORDER BY ORDINAL_POSITION"
-                            .into(),
-                        st.clone(),
-                    )
-                    .await?;
-                info.columns = cols
-                    .into_iter()
-                    .map(|r| Column {
-                        name: r[0].clone().unwrap_or_default(),
-                        cast: String::new(),
-                        data_type: r[1].clone().unwrap_or_default(),
-                        nullable: r[2].as_deref() == Some("YES"),
-                        default: r[3].clone(),
-                        extra: r[4].clone().unwrap_or_default(),
-                    })
-                    .collect();
-                if info.columns.is_empty() {
-                    return Ok(info);
-                }
-                info.primary_key = first_col(
-                    self.rows(
-                        "SELECT CAST(COLUMN_NAME AS CHAR) FROM information_schema.KEY_COLUMN_USAGE \
-                         WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? AND CONSTRAINT_NAME = 'PRIMARY' \
-                         ORDER BY ORDINAL_POSITION"
-                            .into(),
-                        st.clone(),
-                    )
-                    .await?,
-                );
-                info.indexes = self
-                    .rows(
-                        "SELECT CAST(INDEX_NAME AS CHAR), \
-                           CAST(GROUP_CONCAT(COLUMN_NAME ORDER BY SEQ_IN_INDEX SEPARATOR ', ') AS CHAR), \
-                           CAST(MIN(NON_UNIQUE) AS CHAR) \
-                         FROM information_schema.STATISTICS WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? \
-                         GROUP BY INDEX_NAME ORDER BY INDEX_NAME <> 'PRIMARY', 1"
-                            .into(),
-                        st.clone(),
-                    )
-                    .await?
-                    .into_iter()
-                    .map(|r| {
-                        let name = r[0].clone().unwrap_or_default();
-                        let unique = r[2].as_deref() == Some("0");
-                        Index {
-                            primary: name == "PRIMARY",
-                            definition: format!(
-                                "{}({})",
-                                if unique { "UNIQUE " } else { "" },
-                                r[1].clone().unwrap_or_default()
-                            ),
-                            name,
-                            unique,
-                        }
-                    })
-                    .collect();
-                info.foreign_keys = self
-                    .rows(
-                        "SELECT CAST(CONSTRAINT_NAME AS CHAR), \
-                           CAST(CONCAT('FOREIGN KEY (', GROUP_CONCAT(COLUMN_NAME ORDER BY ORDINAL_POSITION SEPARATOR ', '), \
-                             ') REFERENCES ', REFERENCED_TABLE_SCHEMA, '.', REFERENCED_TABLE_NAME, '(', \
-                             GROUP_CONCAT(REFERENCED_COLUMN_NAME ORDER BY ORDINAL_POSITION SEPARATOR ', '), ')') AS CHAR) \
-                         FROM information_schema.KEY_COLUMN_USAGE \
-                         WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? AND REFERENCED_TABLE_NAME IS NOT NULL \
-                         GROUP BY CONSTRAINT_NAME, REFERENCED_TABLE_SCHEMA, REFERENCED_TABLE_NAME ORDER BY 1"
-                            .into(),
-                        st,
-                    )
-                    .await?
-                    .into_iter()
-                    .map(|r| ForeignKey {
-                        name: r[0].clone().unwrap_or_default(),
-                        definition: r[1].clone().unwrap_or_default(),
-                    })
-                    .collect();
-            }
-        }
-        Ok(info)
-    }
-
-    // ---- row grid -------------------------------------------------------
-
-    pub async fn page(&self, q: &GridQuery<'_>) -> Result<(u64, Rows), String> {
-        let e = self.engine();
-        let params = |binds: usize| -> Vec<Cell> {
-            match &q.filter_value {
-                Some(v) if binds > 0 => vec![Some(format!("%{}%", sql::escape_like(v))); binds],
-                _ => vec![],
-            }
-        };
-        let (count_sql, binds) = sql::count(e, q.schema, q.table, q.columns, &q.filter);
-        let total = self
-            .rows(count_sql, params(binds))
-            .await?
-            .first()
-            .and_then(|r| r[0].as_deref())
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(0);
-        let (select_sql, binds) = sql::select(&q.select(Some(q.limit), q.offset));
-        let rows = self.rows(select_sql, params(binds)).await?;
-        Ok((total, rows))
+            tx.commit().await.map_err(err)?;
+            Ok(done)
+        })
     }
 
     // ---- scripts --------------------------------------------------------
 
     /// Run SQL text (one or more statements) on a fresh connection that is
     /// closed afterwards, so no session state or open transaction leaks into
-    /// the pool. `use_db` selects the database first (MySQL).
-    pub async fn script(
-        &self,
-        use_db: Option<&str>,
-        script: String,
-        read_only: bool,
-        max_rows: usize,
-    ) -> ScriptOutcome {
+    /// the pool.
+    pub async fn script(&self, scope: &Scope, script: String, max_rows: usize) -> ScriptOutcome {
         let mut out = ScriptOutcome::default();
-        let e = self.engine();
-        let prelude = prelude(e, use_db, read_only);
+        let prelude = scope.prelude(self.engine());
         let res: Result<(), String> = on_pool!(self, p => {
             async {
                 let mut conn = p.acquire().await.map_err(err)?;
@@ -448,6 +198,7 @@ impl Pool {
                                 if cur.columns.is_empty() {
                                     cur.columns =
                                         row.columns().iter().map(|c| c.name().to_string()).collect();
+                                    cur.sources = row.columns().iter().map(|c| c.source()).collect();
                                 }
                                 cur.total_rows += 1;
                                 if cur.rows.len() < max_rows {
@@ -468,7 +219,7 @@ impl Pool {
                 if !cur.columns.is_empty() {
                     out.sets.push(cur);
                 }
-                if read_only {
+                if scope.read_only {
                     let _ = sqlx::raw_sql("ROLLBACK").execute(&mut *conn).await;
                 }
                 match failure {
@@ -484,15 +235,16 @@ impl Pool {
         out
     }
 
-    /// Stream a script's rows as CSV chunks into `tx`. Read-only, fresh connection.
+    /// Stream a script's rows as CSV chunks into `tx`, on a fresh connection.
+    /// `header` is written when there are no rows to take the names from.
     pub async fn script_csv(
         &self,
-        use_db: Option<String>,
+        scope: Scope,
         script: String,
+        header: Vec<String>,
         tx: tokio::sync::mpsc::Sender<Result<Vec<u8>, std::io::Error>>,
     ) {
-        let e = self.engine();
-        let prelude = prelude(e, use_db.as_deref(), true);
+        let prelude = scope.prelude(self.engine());
         let res: Result<(), String> = on_pool!(self, p => {
             async {
                 let mut conn = p.acquire().await.map_err(err)?;
@@ -527,40 +279,8 @@ impl Pool {
                             return Ok(());
                         }
                 }
-                let _ = tx.send(Ok(csv.finish())).await;
-                Ok(())
-            }
-            .await
-        });
-        if let Err(e) = res {
-            let _ = tx.send(Err(std::io::Error::other(e))).await;
-        }
-    }
-
-    /// Stream a table's rows (with the grid's filter and sort) as CSV chunks.
-    pub async fn table_csv(
-        &self,
-        sql: String,
-        params: Vec<Cell>,
-        header: Vec<String>,
-        tx: tokio::sync::mpsc::Sender<Result<Vec<u8>, std::io::Error>>,
-    ) {
-        let res: Result<(), String> = on_pool!(self, p => {
-            async {
-                let mut csv = CsvChunks::default();
-                csv.row(&header.into_iter().map(Some).collect::<Vec<_>>());
-                let mut q = sqlx::query(AssertSqlSafe(sql));
-                for v in params {
-                    q = q.bind(v);
-                }
-                let mut stream = q.fetch(p);
-                while let Some(row) = stream.next().await {
-                    let row = row.map_err(err)?;
-                    csv.row(&row_cells!(&row));
-                    if let Some(chunk) = csv.take_if_full()
-                        && tx.send(Ok(chunk)).await.is_err() {
-                            return Ok(());
-                        }
+                if !wrote_any && !header.is_empty() {
+                    csv.row(&header.into_iter().map(Some).collect::<Vec<_>>());
                 }
                 let _ = tx.send(Ok(csv.finish())).await;
                 Ok(())
@@ -577,25 +297,8 @@ fn pool_options<DB: sqlx::Database>() -> PoolOptions<DB> {
     PoolOptions::new()
         .max_connections(5)
         .min_connections(0)
-        .acquire_timeout(Duration::from_secs(10))
+        .acquire_timeout(Duration::from_secs(5))
         .idle_timeout(Duration::from_secs(300))
-}
-
-fn prelude(e: Engine, use_db: Option<&str>, read_only: bool) -> Vec<String> {
-    let mut v = Vec::new();
-    if let (Engine::Mysql, Some(db)) = (e, use_db) {
-        v.push(format!("USE {}", sql::quote_ident(e, db)));
-    }
-    if read_only {
-        v.push("START TRANSACTION READ ONLY".to_string());
-    }
-    v
-}
-
-fn first_col(rows: Rows) -> Vec<String> {
-    rows.into_iter()
-        .filter_map(|r| r.into_iter().next().flatten())
-        .collect()
 }
 
 /// Builds CSV text and hands it out in chunks.
@@ -624,106 +327,82 @@ impl CsvChunks {
     }
 }
 
-#[derive(Clone, Debug)]
-pub struct TableEntry {
-    pub name: String,
-    pub kind: String,
-    pub rows: Option<i64>,
-    pub exact: bool,
+/// Where a result column comes from, as reported by the server.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Source {
+    /// Table OID and column number.
+    Pg { table: u32, column: i16 },
+    /// `schema.table` and the column's own name.
+    My { table: String, column: String },
 }
 
+impl Source {
+    pub fn same_table(&self, other: &Source) -> bool {
+        match (self, other) {
+            (Source::Pg { table: a, .. }, Source::Pg { table: b, .. }) => a == b,
+            (Source::My { table: a, .. }, Source::My { table: b, .. }) => a == b,
+            _ => false,
+        }
+    }
+}
+
+trait HasSource {
+    fn source(&self) -> Option<Source>;
+}
+
+impl HasSource for PgColumn {
+    fn source(&self) -> Option<Source> {
+        Some(Source::Pg {
+            table: self.relation_id()?.0,
+            column: self.relation_attribute_no()?,
+        })
+    }
+}
+
+impl HasSource for MySqlColumn {
+    fn source(&self) -> Option<Source> {
+        match self.origin() {
+            ColumnOrigin::Table(t) => Some(Source::My {
+                table: t.table.to_string(),
+                column: t.name.to_string(),
+            }),
+            _ => None,
+        }
+    }
+}
+
+/// How to run a script.
 #[derive(Clone, Debug, Default)]
-pub struct Column {
-    pub name: String,
-    pub data_type: String,
-    /// PostgreSQL: the type text parameters are cast to. Empty for MySQL.
-    pub cast: String,
-    pub nullable: bool,
-    pub default: Option<String>,
-    pub extra: String,
+pub struct Scope {
+    /// MySQL: the database to `USE`.
+    pub db: Option<String>,
+    /// PostgreSQL: the schema that unqualified names resolve to first.
+    pub schema: Option<String>,
+    pub read_only: bool,
 }
 
-#[derive(Clone, Debug)]
-pub struct Index {
-    pub name: String,
-    pub definition: String,
-    pub unique: bool,
-    pub primary: bool,
-}
-
-#[derive(Clone, Debug)]
-pub struct ForeignKey {
-    pub name: String,
-    pub definition: String,
-}
-
-#[derive(Clone, Debug, Default)]
-pub struct TableInfo {
-    pub columns: Vec<Column>,
-    pub primary_key: Vec<String>,
-    pub indexes: Vec<Index>,
-    pub foreign_keys: Vec<ForeignKey>,
-}
-
-impl TableInfo {
-    pub fn column_names(&self) -> Vec<String> {
-        self.columns.iter().map(|c| c.name.clone()).collect()
-    }
-    pub fn column(&self, name: &str) -> Option<&Column> {
-        self.columns.iter().find(|c| c.name == name)
-    }
-    pub fn typed(&self, name: &str) -> TypedCol {
-        TypedCol {
-            name: name.to_string(),
-            cast: self
-                .column(name)
-                .map(|c| c.cast.clone())
-                .unwrap_or_default(),
+impl Scope {
+    fn prelude(&self, e: Engine) -> Vec<String> {
+        let mut v = Vec::new();
+        match (e, &self.db, &self.schema) {
+            (Engine::Mysql, Some(db), _) => v.push(format!("USE {}", sql::quote_ident(e, db))),
+            (Engine::Postgres, _, Some(s)) if s != "public" => v.push(format!(
+                "SET search_path TO {}, public",
+                sql::quote_ident(e, s)
+            )),
+            _ => {}
         }
-    }
-    pub fn typed_pk(&self) -> Vec<TypedCol> {
-        self.primary_key.iter().map(|n| self.typed(n)).collect()
-    }
-}
-
-/// What the row grid asks for.
-pub struct GridQuery<'a> {
-    pub engine: Engine,
-    pub schema: &'a str,
-    pub table: &'a str,
-    pub columns: &'a [String],
-    pub filter: Option<Filter>,
-    pub filter_value: Option<String>,
-    pub sort: Option<(&'a str, bool)>,
-    pub limit: u64,
-    pub offset: u64,
-}
-
-impl<'a> GridQuery<'a> {
-    pub fn select(&self, limit: Option<u64>, offset: u64) -> sql::Select<'a> {
-        sql::Select {
-            engine: self.engine,
-            schema: self.schema,
-            table: self.table,
-            columns: self.columns,
-            filter: self.filter.clone(),
-            sort: self.sort,
-            limit,
-            offset,
+        if self.read_only {
+            v.push("START TRANSACTION READ ONLY".to_string());
         }
-    }
-
-    pub fn filter_params(&self, binds: usize) -> Vec<Cell> {
-        match &self.filter_value {
-            Some(v) if binds > 0 => vec![Some(format!("%{}%", sql::escape_like(v))); binds],
-            _ => vec![],
-        }
+        v
     }
 }
 
 #[derive(Clone, Debug, Default)]
 pub struct ResultSet {
     pub columns: Vec<String>,
+    pub sources: Vec<Option<Source>>,
     pub rows: Rows,
     pub total_rows: usize,
     pub affected: Option<u64>,

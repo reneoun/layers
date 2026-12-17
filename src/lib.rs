@@ -1,12 +1,15 @@
 //! layers: a small web UI to browse, query and edit PostgreSQL and MySQL databases.
 
+pub mod catalog;
 pub mod config;
 pub mod db;
+pub mod parse;
 pub mod session;
 pub mod sql;
 pub mod views;
 pub mod web;
 
+use axum::extract::DefaultBodyLimit;
 use axum::routing::{get, post};
 use axum::{Router, middleware};
 use config::ConnConfig;
@@ -56,15 +59,21 @@ pub fn app(state: Arc<AppState>) -> Router {
         .route("/c/{conn}/{db}", get(web::db_root))
         .route("/c/{conn}/{db}/{schema}", get(web::schema_root))
         .route(table, get(web::structure))
-        .route(&format!("{table}/data"), get(web::data))
+        .route(
+            &format!("{table}/data"),
+            get(web::data).post(web::data_post),
+        )
         .route(&format!("{table}/edit"), get(web::edit_get))
         .route(&format!("{table}/save"), post(web::save))
-        .route(&format!("{table}/delete"), post(web::delete))
+        .route(&format!("{table}/rows/delete"), post(web::rows_delete))
+        .route(&format!("{table}/rows/export.csv"), post(web::rows_export))
         .route(&format!("{table}/export.csv"), get(web::export_table))
+        .route("/t/{conn}/{db}/{schema}", post(web::tables_action))
         .route("/q/{conn}/{db}", get(web::sql_get).post(web::sql_post))
         .route("/q/{conn}/{db}/export.csv", post(web::sql_export))
-        .route("/static/app.css", get(web::css))
-        .route("/static/app.js", get(web::js))
+        .route("/static/{name}", get(web::asset))
+        // Long scripts and large row selections.
+        .layer(DefaultBodyLimit::max(16 * 1024 * 1024))
         .layer(middleware::from_fn_with_state(
             state.clone(),
             session::guard,

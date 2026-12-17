@@ -10,7 +10,7 @@ use axum::body::Body;
 use axum::http::{Request, StatusCode, header};
 use http_body_util::BodyExt;
 use layers::config::{ConnConfig, Engine};
-use layers::db::Pool;
+use layers::db::{Pool, Scope};
 use tower::ServiceExt;
 
 fn conn_from_env(var: &str, engine: Engine) -> Option<ConnConfig> {
@@ -164,7 +164,7 @@ line2'), ('zulu', NULL, 'x');
             "#
         }
     };
-    let out = pool.script(None, script.to_string(), false, 10).await;
+    let out = pool.script(&Scope::default(), script.to_string(), 10).await;
     assert!(out.error.is_none(), "setup failed: {:?}", out.error);
 }
 
@@ -175,6 +175,362 @@ async fn scalar(pool: &Pool, sql: &str) -> Option<String> {
         Engine::Mysql => format!("SELECT CAST(({sql}) AS CHAR)"),
     };
     pool.rows(cast, vec![]).await.unwrap()[0][0].clone()
+}
+
+async fn count(pool: &Pool, table: &str) -> u64 {
+    let n = scalar(pool, &format!("SELECT COUNT(*) FROM {table}")).await;
+    n.unwrap().parse().unwrap()
+}
+
+async fn run(pool: &Pool, sql: &str) {
+    let out = pool.script(&Scope::default(), sql.into(), 10).await;
+    assert!(out.error.is_none(), "{sql}: {:?}", out.error);
+}
+
+/// Deleting and exporting picked rows, with a composite primary key.
+async fn rows(c: &mut Client, pool: &Pool, base: &str, e: Engine) {
+    let seed = "DROP TABLE IF EXISTS layers_t_pair; \
+        CREATE TABLE layers_t_pair (a int NOT NULL, b varchar(20) NOT NULL, v int, PRIMARY KEY (b, a)); \
+        INSERT INTO layers_t_pair VALUES (1,'x',1), (1,'y',2), (2,'x',3), (2,'q\"''\\,',4), (3,'z',5), (4,'z',6)";
+    // A backslash needs escaping in MySQL only.
+    let seed = match e {
+        Engine::Postgres => seed.to_string(),
+        Engine::Mysql => seed.replace('\\', "\\\\"),
+    };
+    run(pool, &seed).await;
+    let t = format!("{base}/layers_t_pair");
+    let (del, export) = (format!("{t}/rows/delete"), format!("{t}/rows/export.csv"));
+    let ok = ("confirmed", "1");
+
+    // Keys follow the key's column order, not the table's.
+    let r = c.get(&format!("{t}/data")).await;
+    assert!(
+        r.body
+            .contains(r#"data-key="[&quot;x&quot;,&quot;1&quot;]""#),
+        "{}",
+        r.body
+    );
+
+    let odd = r#"["q\"'\\,","2"]"#;
+    let r = c
+        .post(&export, &[("row", r#"["x","1"]"#), ("row", odd)], true)
+        .await;
+    assert_eq!(
+        r.body, "a,b,v\n2,\"q\"\"'\\,\",4\n1,x,1\n",
+        "only the picked rows"
+    );
+    let r = c.post(&export, &[("row", r#"["none","1"]"#)], true).await;
+    assert_eq!(r.body, "a,b,v\n", "headers without rows");
+
+    // Refused: no token, wrong key size, not JSON, nothing picked.
+    let r = c.post(&del, &[("row", r#"["x","1"]"#), ok], false).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN);
+    for bad in [r#"["x"]"#, r#"["x","1","2"]"#, "x", r#"[null,"1"]"#] {
+        let r = c.post(&del, &[("row", bad), ok], true).await;
+        assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY, "{bad}");
+    }
+    let r = c.post(&del, &[ok], true).await;
+    assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(count(pool, "layers_t_pair").await, 6);
+
+    // One missing row rolls back the whole selection.
+    let r = c
+        .post(
+            &del,
+            &[("row", r#"["x","1"]"#), ("row", r#"["x","9"]"#), ok],
+            true,
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(r.body.contains("Nothing was changed"), "{}", r.body);
+    assert_eq!(count(pool, "layers_t_pair").await, 6);
+
+    // Composite keys delete exactly the picked rows; a repeated key counts once.
+    let r = c
+        .post(
+            &del,
+            &[("row", r#"["x","1"]"#), ("row", odd), ("row", odd), ok],
+            true,
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.body);
+    assert_eq!(count(pool, "layers_t_pair").await, 4);
+    assert_eq!(
+        count(pool, "layers_t_pair WHERE a = 1 AND b = 'x'").await,
+        0
+    );
+    assert_eq!(
+        count(pool, "layers_t_pair WHERE a = 2 AND b = 'x'").await,
+        1
+    );
+
+    // All rows that match the filter, but only if it is still that many.
+    let all = |n| [("all", "1"), ("ret", "fc=b&fo=eq&fv=z"), ("expect", n), ok];
+    let r = c.post(&del, &all("1"), true).await;
+    assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY, "{}", r.body);
+    assert_eq!(count(pool, "layers_t_pair").await, 4);
+    let r = c.post(&del, &all("2"), true).await;
+    assert_eq!(r.location, Some(format!("{t}/data?fc=b&fo=eq&fv=z")));
+    assert_eq!(count(pool, "layers_t_pair").await, 2);
+    let r = c.post(&del, &[("all", "1"), ok], true).await;
+    assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY, "needs a count");
+
+    // Cloning starts from the row's values but makes a new row.
+    let r = c.get(&format!("{t}/edit?k=x&k=2&clone=1")).await;
+    assert!(
+        r.body.contains("Clone row") && r.body.contains("name=\"_new\""),
+        "{}",
+        r.body
+    );
+
+    // A value that does not fit is an error, never cut off silently.
+    let long = "much longer than twenty characters";
+    let new = [
+        ("_new", "1"),
+        ("m.0", "value"),
+        ("v.0", "8"),
+        ("m.1", "value"),
+        ("v.1", long),
+        ("m.2", "null"),
+    ];
+    let r = c.post(&format!("{t}/save"), &new, true).await;
+    assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(count(pool, "layers_t_pair").await, 2);
+}
+
+/// Custom SQL gets row actions only when its rows are provably table rows.
+async fn mapping(c: &mut Client, base: &str) {
+    let t = format!("{base}/layers_t/data");
+    let pair = format!("data-base=\"{base}/layers_t_pair\"");
+    let accepted = [
+        "SELECT * FROM layers_t_pair",
+        "select v, b as renamed, a from layers_t_pair p where v > 0 order by v limit 5",
+        "SELECT a, b, v * 2 AS twice FROM layers_t_pair;",
+    ];
+    for sql in accepted {
+        let r = c.post(&t, &[("sql", sql)], true).await;
+        // The mapped table counts, not the page the SQL was typed on.
+        assert!(r.body.contains(&pair), "{sql}: {}", r.body);
+        assert!(r.body.contains("data-key="), "{sql}");
+    }
+    let refused = [
+        ("SELECT a, v FROM layers_t_pair", "key column b"),
+        (
+            "SELECT a, b, a AS b2, b AS a2 FROM layers_t_pair",
+            "more than once",
+        ),
+        ("SELECT a + 0 AS a, b FROM layers_t_pair", "key column a"),
+        (
+            "SELECT p.* FROM layers_t_pair p JOIN layers_t l ON true",
+            "",
+        ),
+        ("SELECT p.* FROM layers_t_pair p, layers_t l", ""),
+        ("SELECT * FROM (SELECT * FROM layers_t_pair) s", ""),
+        (
+            "SELECT * FROM layers_t_pair UNION SELECT * FROM layers_t_pair",
+            "",
+        ),
+        ("SELECT DISTINCT a, b FROM layers_t_pair", ""),
+        ("SELECT a, b FROM layers_t_pair GROUP BY a, b", ""),
+        (
+            "WITH s AS (SELECT * FROM layers_t_pair) SELECT * FROM s",
+            "",
+        ),
+        ("SELECT * FROM layers_t_view", ""),
+        ("SELECT * FROM layers_t_nopk", "no primary key"),
+        ("SELECT 1 AS a, 'x' AS b", ""),
+        (
+            "SELECT * FROM layers_t_pair; SELECT * FROM layers_t_pair",
+            "more than one statement",
+        ),
+    ];
+    let q = t.replace("/c/t/", "/q/t/");
+    let q = q.rsplitn(4, '/').last().unwrap();
+    let view = "CREATE VIEW layers_t_view AS SELECT * FROM layers_t_pair";
+    let r = c.post(q, &[("sql", view)], true).await;
+    assert!(!r.body.contains("class=\"error\""), "{}", r.body);
+    for (sql, why) in refused {
+        let r = c.post(&t, &[("sql", sql)], true).await;
+        assert!(!r.body.contains("class=\"error\""), "{sql}: {}", r.body);
+        assert!(!r.body.contains("data-key="), "{sql}");
+        let (_, rest) = r.body.split_once("data-reason=\"").expect(sql);
+        let reason = rest.split('"').next().unwrap();
+        assert!(reason.contains(why), "{sql}: {reason}");
+    }
+    // A view over one table is still not that table.
+    let r = c.get(&format!("{base}/layers_t_view/data")).await;
+    assert!(r.body.contains("data-reason=") && !r.body.contains("data-key="));
+
+    // Explain never runs a second statement.
+    let sql = "SELECT 1; DELETE FROM layers_t_pair";
+    let r = c.post(&t, &[("sql", sql), ("explain", "1")], true).await;
+    assert!(r.body.contains("Cannot explain"), "{}", r.body);
+    let r = c
+        .post(
+            &t,
+            &[("sql", "SELECT * FROM layers_t_pair"), ("explain", "1")],
+            true,
+        )
+        .await;
+    assert!(r.body.contains("data-explain") && !r.body.contains("data-key="));
+    let r = c
+        .post(
+            &t,
+            &[("sql", "SELECT * FROM layers_t_pair WHERE a = 99")],
+            true,
+        )
+        .await;
+    assert!(r.body.contains("No rows"), "{}", r.body);
+    let r = c
+        .post(
+            &t,
+            &[("sql", "DELETE FROM layers_t_pair WHERE a = 99")],
+            true,
+        )
+        .await;
+    assert!(r.body.contains("0 rows affected"), "{}", r.body);
+}
+
+/// Actions on whole tables.
+async fn tables(c: &mut Client, pool: &Pool, base: &str, e: Engine) {
+    let act = base.replacen("/c/", "/t/", 1);
+    let ok = ("confirmed", "1");
+    run(pool, "CREATE TABLE layers_t_bulk (id int PRIMARY KEY, pair_a int, pair_b varchar(20), FOREIGN KEY (pair_b, pair_a) REFERENCES layers_t_pair (b, a)); \
+               INSERT INTO layers_t_bulk VALUES (1, 2, 'x')").await;
+
+    // A composite foreign key links to the row it references.
+    let r = c.get(&format!("{base}/layers_t_bulk/data")).await;
+    let link = "layers_t_pair/data?fc=b&amp;fo=eq&amp;fv=x&amp;fc=a&amp;fo=eq&amp;fv=2";
+    assert!(r.body.contains(link), "{}", r.body);
+
+    let r = c
+        .post(
+            &act,
+            &[("action", "analyze"), ("table", "layers_t_bulk")],
+            false,
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN);
+    let maintain: &[&str] = match e {
+        Engine::Postgres => &["analyze", "vacuum"],
+        Engine::Mysql => &["analyze", "optimize", "check"],
+    };
+    for a in maintain {
+        let r = c
+            .post(
+                &act,
+                &[
+                    ("action", a),
+                    ("table", "layers_t_bulk"),
+                    ("table", "layers_t_pair"),
+                ],
+                true,
+            )
+            .await;
+        assert_eq!(r.location.as_deref(), Some(base), "{a}: {}", r.body);
+        let r = c.get(base).await;
+        assert!(r.body.contains("2 tables done."), "{a}: {}", r.body);
+    }
+
+    // Destructive actions name the tables first.
+    let r = c
+        .post(
+            &act,
+            &[("action", "truncate"), ("table", "layers_t_bulk")],
+            true,
+        )
+        .await;
+    assert!(r.body.contains("Truncate 1 table?") && r.body.contains("<li>layers_t_bulk</li>"));
+    assert_eq!(count(pool, "layers_t_bulk").await, 1);
+    let r = c
+        .post(
+            &act,
+            &[("action", "truncate"), ("table", "layers_t_view"), ok],
+            true,
+        )
+        .await;
+    assert_eq!(
+        r.status,
+        StatusCode::BAD_REQUEST,
+        "views have no rows of their own"
+    );
+    let r = c
+        .post(
+            &act,
+            &[
+                ("action", "drop"),
+                ("table", "layers_t_bulk"),
+                ("table", "no_such"),
+                ok,
+            ],
+            true,
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND);
+    let r = c
+        .post(
+            &act,
+            &[("action", "grant"), ("table", "layers_t_bulk"), ok],
+            true,
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+
+    // Another table depends on this one: nothing happens, and it says so.
+    let r = c
+        .post(
+            &act,
+            &[("action", "drop"), ("table", "layers_t_pair"), ok],
+            true,
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER);
+    let r = c.get(base).await;
+    assert!(
+        r.body.contains("toast bad") && r.body.contains("failed"),
+        "{}",
+        r.body
+    );
+    assert_eq!(count(pool, "layers_t_pair").await, 2);
+
+    c.post(
+        &act,
+        &[("action", "truncate"), ("table", "layers_t_bulk"), ok],
+        true,
+    )
+    .await;
+    assert_eq!(count(pool, "layers_t_bulk").await, 0);
+    let names = ["layers_t_bulk", "layers_t_pair", "layers_t_view"].map(|t| ("table", t));
+    c.post(
+        &act,
+        &[names[0], names[1], names[2], ("action", "drop"), ok],
+        true,
+    )
+    .await;
+    let r = c.get(base).await;
+    assert!(r.body.contains("3 tables done."), "{}", r.body);
+    assert!(!r.body.contains("layers_t_pair"));
+
+    // Routines and the like are listed with SQL to inspect them.
+    run(pool, match e {
+        Engine::Postgres => "DROP FUNCTION IF EXISTS layers_t_fn; DROP SEQUENCE IF EXISTS layers_t_seq; DROP TYPE IF EXISTS layers_t_type; \
+            CREATE FUNCTION layers_t_fn(x int) RETURNS int LANGUAGE sql AS 'SELECT x'; CREATE SEQUENCE layers_t_seq; CREATE TYPE layers_t_type AS ENUM ('a')",
+        Engine::Mysql => "DROP PROCEDURE IF EXISTS layers_t_fn; CREATE PROCEDURE layers_t_fn() SELECT 1",
+    }).await;
+    let r = c.get(base).await;
+    assert!(r.body.contains("layers_t_fn"), "{}", r.body);
+    if e == Engine::Postgres {
+        assert!(r.body.contains("layers_t_seq") && r.body.contains("layers_t_type"));
+        assert!(r.body.contains("pg_get_functiondef("));
+        run(
+            pool,
+            "DROP FUNCTION layers_t_fn; DROP SEQUENCE layers_t_seq; DROP TYPE layers_t_type",
+        )
+        .await;
+    } else {
+        assert!(r.body.contains("SHOW CREATE PROCEDURE"));
+        run(pool, "DROP PROCEDURE layers_t_fn").await;
+    }
 }
 
 async fn suite(cfg: ConnConfig) {
@@ -191,22 +547,15 @@ async fn suite(cfg: ConnConfig) {
     assert!(r.body.contains(">t<"), "home lists the connection");
     assert!(c.cookie.is_some(), "session cookie set");
 
+    // The configured database opens directly, and `public` inside it.
     let r = c.get("/c/t").await;
-    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
-    assert!(r.body.contains(&db));
-
+    assert_eq!(r.location, Some(format!("/c/t/{db}")));
     let schema = match e {
-        Engine::Postgres => {
-            let r = c.get(&format!("/c/t/{db}")).await;
-            assert!(r.body.contains("public"), "{}", r.body);
-            "public".to_string()
-        }
-        Engine::Mysql => {
-            let r = c.get(&format!("/c/t/{db}")).await;
-            assert_eq!(r.status, StatusCode::SEE_OTHER);
-            db.clone()
-        }
+        Engine::Postgres => "public".to_string(),
+        Engine::Mysql => db.clone(),
     };
+    let r = c.get(&format!("/c/t/{db}")).await;
+    assert_eq!(r.location, Some(format!("/c/t/{db}/{schema}")));
     let base = format!("/c/t/{db}/{schema}");
     let r = c.get(&base).await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.body);
@@ -230,12 +579,25 @@ async fn suite(cfg: ConnConfig) {
     assert_eq!(r.status, StatusCode::OK, "{}", r.body);
     assert!(r.body.contains("O'Neil &lt;b&gt;"), "value escaped");
     assert!(!r.body.contains("O'Neil <b>"));
-    assert!(r.body.contains("3 rows"));
+    assert!(r.body.contains("1–3 of 3 rows"));
+    assert!(
+        r.body.contains("data-name=\"layers_t\""),
+        "sidebar lists tables"
+    );
+    let order = match e {
+        Engine::Postgres => "ORDER BY &quot;id&quot;",
+        Engine::Mysql => "ORDER BY `id`",
+    };
+    assert!(r.body.contains(order), "editor holds the query: {}", r.body);
     assert!(r.body.contains("class=\"null\""), "NULL rendered");
 
-    let r = c.get(&format!("{t}/data?fval=neil")).await;
-    assert!(r.body.contains("1 rows"), "filter any column: {}", r.body);
-    let r = c.get(&format!("{t}/data?fcol=name&fval=%25")).await;
+    let r = c.get(&format!("{t}/data?fc=&fo=contains&fv=neil")).await;
+    assert!(
+        r.body.contains("of 1 row ·"),
+        "filter any column: {}",
+        r.body
+    );
+    let r = c.get(&format!("{t}/data?fc=name&fo=contains&fv=%25")).await;
     assert!(r.body.contains("0 rows"), "LIKE wildcard escaped");
     let r = c.get(&format!("{t}/data?sort=name&dir=desc")).await;
     let z = r.body.find("zulu").unwrap();
@@ -311,7 +673,11 @@ async fn suite(cfg: ConnConfig) {
         )
         .await;
     assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.body);
-    assert!(r.location.unwrap().ends_with("msg=saved"));
+    assert!(r.location.unwrap().ends_with("/data"));
+    let r = c.get(&format!("{t}/data")).await;
+    assert!(r.body.contains("Row saved."), "message on the next page");
+    let r = c.get(&format!("{t}/data")).await;
+    assert!(!r.body.contains("Row saved."), "and only there");
     assert_eq!(
         scalar(&pool, "SELECT name FROM layers_t WHERE id = 1").await,
         Some("alpha'2".into())
@@ -356,7 +722,7 @@ async fn suite(cfg: ConnConfig) {
         .await;
     if e == Engine::Postgres {
         assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY);
-        assert!(r.body.contains("Error"));
+        assert!(r.body.contains("class=\"error\""));
     }
 
     // Insert with defaults.
@@ -390,24 +756,27 @@ async fn suite(cfg: ConnConfig) {
     let id = scalar(&pool, "SELECT id FROM layers_t WHERE name = 'inserted'")
         .await
         .unwrap();
-    c.get(&format!("{t}/edit?k={id}")).await;
-    let r = c.post(&format!("{t}/delete"), &[("k", &id)], true).await;
+    let key = format!("[\"{id}\"]");
+    let del = format!("{t}/rows/delete");
+    let r = c.post(&del, &[("row", &key)], true).await;
+    assert!(r.body.contains("Delete 1 row from layers_t?"), "asks first");
+    assert!(r.body.contains(&format!("id = {id}")));
+    assert_eq!(count(&pool, "layers_t").await, 4);
+    let r = c
+        .post(&del, &[("row", &key), ("confirmed", "1")], true)
+        .await;
     assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.body);
-    assert_eq!(
-        scalar(&pool, "SELECT COUNT(*) FROM layers_t").await,
-        Some("3".into())
-    );
-    let r = c.post(&format!("{t}/delete"), &[("k", "9999")], true).await;
-    assert_eq!(
-        r.status,
-        StatusCode::UNPROCESSABLE_ENTITY,
-        "deleting a missing row is an error"
-    );
+    assert_eq!(count(&pool, "layers_t").await, 3);
+
+    rows(&mut c, &pool, &base, e).await;
+    mapping(&mut c, &base).await;
+    tables(&mut c, &pool, &base, e).await;
 
     // Table without a primary key is read-only.
     let r = c.get(&format!("{base}/layers_t_nopk/data")).await;
     assert!(r.body.contains("no primary key"));
     assert!(!r.body.contains("/edit?k="));
+    assert!(!r.body.contains("data-key="));
 
     // Identifier with the engine's quote character.
     let weird = match e {
@@ -416,10 +785,12 @@ async fn suite(cfg: ConnConfig) {
     };
     let r = c.get(&format!("{base}/{weird}/data")).await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.body);
-    assert!(r.body.contains("1 rows"));
+    assert!(r.body.contains("of 1 row ·"));
 
     // CSV export of a table, filtered.
-    let r = c.get(&format!("{t}/export.csv?fcol=name&fval=zulu")).await;
+    let r = c
+        .get(&format!("{t}/export.csv?fc=name&fo=eq&fv=zulu"))
+        .await;
     assert_eq!(r.status, StatusCode::OK);
     assert!(
         r.body.starts_with("id,name,qty,note,created\n"),
@@ -443,7 +814,7 @@ async fn suite(cfg: ConnConfig) {
         )
         .await;
     assert_eq!(r.status, StatusCode::OK);
-    assert!(r.body.contains("<th>who</th>"), "{}", r.body);
+    assert!(r.body.contains("data-col=\"who\">who</th>"), "{}", r.body);
     assert!(r.body.contains("1 rows affected"), "{}", r.body);
     assert_eq!(
         scalar(&pool, "SELECT qty FROM layers_t WHERE id = 3").await,
@@ -503,13 +874,12 @@ async fn suite(cfg: ConnConfig) {
 
     let out = pool
         .script(
-            None,
+            &Scope::default(),
             match e {
                 Engine::Postgres => "DROP TABLE layers_t, \"layers_t we\"\"ird\", layers_t_nopk",
                 Engine::Mysql => "DROP TABLE layers_t, `layers_t we``ird`, layers_t_nopk",
             }
             .to_string(),
-            false,
             1,
         )
         .await;

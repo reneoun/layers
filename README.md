@@ -24,20 +24,41 @@ the [roadmap](#roadmap); they are not built yet.
 - **PostgreSQL and MySQL/MariaDB** through one UI (tested on PostgreSQL 18 and MySQL 8.4).
 - **Saved connections** from a TOML file, plus a login form for one-off
   connections that live only in server memory for your browser session.
-- **Browse**: databases, schemas, tables and views with row counts (exact for
-  small tables, estimated for large ones).
-- **Table structure**: columns, types, nullability, defaults, identity and
-  generated columns, indexes and foreign keys.
-- **Row grid**: pagination, sort by any column, filter on one column or on all
-  columns, NULLs shown as NULL.
+- **Side panel** with connection, database and schema pickers and a table
+  filter. `snake_case` tables are grouped by prefix in a tree you can switch
+  off. Ctrl+B (or Cmd+B) hides the panel, and layers remembers it.
+- **Workbench**: a table page always shows the SQL behind its grid in an
+  editor, with the rows right below. Sorting, filtering and paging rewrite that
+  SQL. Change it and press Run or Ctrl+Enter to see your own result in place;
+  edits never run by themselves. The SQL page uses the same layout.
+- **Row grid**: scrolls in its own box with a sticky header and first column,
+  one or more filter conditions, 25 to 500 rows per page or all, a column
+  picker that is remembered per table, a copy button on each cell, and links
+  from foreign keys to the rows they reference.
+- **Row selection**: pick rows, or all rows that match the filter, and edit,
+  clone, copy, export or delete them from a bar at the bottom. Results of your
+  own SQL get the same actions when layers can prove that each row is one row
+  of one table with its full primary key. Otherwise it offers copy and export
+  and says why.
 - **Edit rows** by primary key: update only the fields you changed, insert
-  with DEFAULT or NULL per column, delete with a confirmation. Every write runs
-  in a transaction and is rolled back unless exactly the expected number of
-  rows is affected.
-- **SQL console**: run one or more statements, see each result set, affected
-  row counts and errors. Optional read-only transaction. Ctrl+Enter runs.
-- **CSV export** of a table (with the current filter and sort) or of a query
-  result. Streams, so large tables do not fill memory.
+  with DEFAULT or NULL per column. Every row edit and delete runs in a
+  transaction and is rolled back unless exactly the expected number of rows is
+  affected.
+- **Table list** with row counts (exact for small tables, estimated for large
+  ones) and sizes, and bulk actions: analyze, vacuum or optimize, truncate,
+  drop. Destructive ones name the tables and ask first.
+- **Structure**: columns with key and type badges, defaults, indexes and
+  foreign keys. Dropdowns list routines, events, sequences and types, with SQL
+  templates to create new ones.
+- **SQL**: run one or more statements, see each result set, affected row counts
+  and errors. EXPLAIN in one click. Optional read-only transaction.
+- **SQL library**: recent queries and saved scripts with tags and search, kept
+  in your browser, with JSON export and import.
+- **Connect panel**: a shell command that asks for the password and writes an
+  env file, and a prompt that tells an AI coding agent how to use it.
+- **CSV export** of a table (with the current filter and sort), of selected
+  rows or of a query result. Table and query exports stream, so large tables do
+  not fill memory.
 - **Light and dark** themes that follow your system setting.
 - **One binary**, about 8 MB, with HTML, CSS and JS built in.
 
@@ -96,17 +117,22 @@ Treat it like a database client with a web front end.
   arguments are visible to other local users. The session id changes on login.
 - **CSRF**: every form that changes something carries a per-session token,
   and the session cookie is `HttpOnly` and `SameSite=Strict`.
-- **SQL injection**: all row values go to the database as bind parameters.
-  Table and column names are quoted for each engine. Sort and filter columns
-  are checked against the real column list.
+- **SQL injection**: every write to a row sends its values as bind parameters.
+  The query shown in the editor contains filter values as quoted literals,
+  because it is meant to be read and edited; it runs in a read-only
+  transaction. Table and column names are quoted for each engine. Sort and
+  filter columns are checked against the real column list.
 - **Content Security Policy**: no inline scripts or styles, no third-party
   requests, framing denied.
 - **Passwords** are never logged or shown. Connections opened from the form
-  are kept in memory only. Keep your config file private (`chmod 600`; layers
+  are kept in memory only. The server never sends a stored password to the
+  browser. Keep your config file private (`chmod 600`; layers
   warns when other users can read it).
+- The **SQL library** keeps the text of queries you run in the browser's local
+  storage, including any values in them. Clear it on a shared computer.
 - There is no TLS. If you expose layers beyond your machine, put it behind a
   reverse proxy with TLS and set a token.
-- The SQL console runs whatever you type. "Read-only transaction" is a safety
+- The SQL editor runs whatever you type. "Read-only" is a safety
   net for queries, not a sandbox: a `COMMIT` inside your script ends it.
 
 ## Roadmap
@@ -118,8 +144,9 @@ Planned, **not built yet**:
   model and key you bring yourself.
 - **Charts and visualisation** of query results.
 - Personalisation: themes and saved layouts.
-- Saved queries and query history.
-- Follow foreign keys from a row to the rows it references.
+- CSV import, and export as SQL or JSON.
+- Editing several rows at once.
+- Moving and copying tables between databases.
 - SQLite support.
 - Prebuilt binaries and a Docker image.
 
@@ -149,9 +176,10 @@ CI runs `cargo fmt --check`, `cargo clippy -D warnings` and all tests against
 PostgreSQL 18 and MySQL 8.4.
 
 How it works, briefly: axum serves server-rendered HTML (maud) with a little
-vanilla JS. sqlx talks to the databases. Every value is read back as text, by
-casting columns to text in prepared queries or through the text protocol in
-the SQL console, so any column type displays without per-type code.
+vanilla JS. sqlx talks to the databases. Values are read back as text, so any
+column type displays without per-type code. `src/catalog.rs` decides whether a
+result row can be edited: the SQL must be a plain SELECT from one table, and the
+server's own column metadata must say the same.
 
 ## License
 
