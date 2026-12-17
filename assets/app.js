@@ -685,6 +685,47 @@ const layers = (() => {
     copy(text ?? "", text === null ? "NULL: copied an empty value" : "cut" in cell.dataset ? "Copied the first 64 KB" : "Copied");
   });
 
+  // ---- image previews ---------------------------------------------------------------
+
+  // A picture that fails to load (moved file, dead link) shows a quiet placeholder.
+  document.addEventListener("error", (ev) => {
+    const img = ev.target;
+    if (img instanceof HTMLImageElement && img.matches("img.thumb, .preview img")) img.closest("a, td")?.classList.add("broken");
+  }, true);
+
+  let viewer = null;
+  function closeViewer() {
+    if (!viewer) return;
+    const { node, opener } = viewer;
+    viewer = null;
+    node.remove();
+    opener?.isConnected && opener.focus?.({ preventScroll: true });
+  }
+  function openViewer(thumb) {
+    closeViewer();
+    const text = thumb.closest("td")?.title || "";
+    const close = el("button", { type: "button", class: "ghost", onclick: closeViewer }, "Close");
+    const picture = el("img", { src: thumb.currentSrc || thumb.src, alt: text, referrerpolicy: thumb.getAttribute("referrerpolicy") });
+    const node = el("div", { id: "imgview", role: "dialog", "aria-modal": "true", "aria-label": "Image preview" },
+      el("figure", {}, picture, el("figcaption", {}, el("span", { class: "mono" }, text), close)));
+    // A click outside the picture closes it too.
+    node.addEventListener("click", (ev) => { if (ev.target === node) closeViewer(); });
+    document.body.append(node);
+    viewer = { node, opener: thumb };
+    close.focus({ preventScroll: true });
+  }
+  document.addEventListener("click", (ev) => {
+    const thumb = ev.target.closest?.("img.thumb");
+    if (!thumb || thumb.closest("td.broken")) return;
+    ev.preventDefault();
+    openViewer(thumb);
+  });
+  document.addEventListener("keydown", (ev) => {
+    if (!viewer) return;
+    if (ev.key === "Escape") { ev.preventDefault(); ev.stopPropagation(); closeViewer(); }
+    else if (ev.key === "Tab") { ev.preventDefault(); $("button", viewer.node).focus(); }
+  }, true);
+
   // ---- shared page behaviour --------------------------------------------------------
 
   const GUARDED = "#results thead a, #results .pager a, #results .filters a";

@@ -3,6 +3,7 @@
 pub mod catalog;
 pub mod config;
 pub mod db;
+pub mod images;
 pub mod parse;
 pub mod session;
 pub mod sql;
@@ -71,6 +72,7 @@ pub fn app(state: Arc<AppState>) -> Router {
         .route("/t/{conn}/{db}/{schema}", post(web::tables_action))
         .route("/q/{conn}/{db}", get(web::sql_get).post(web::sql_post))
         .route("/q/{conn}/{db}/export.csv", post(web::sql_export))
+        .route("/img/{conn}", get(web::image))
         .route("/static/{name}", get(web::asset))
         // Long scripts and large row selections.
         .layer(DefaultBodyLimit::max(16 * 1024 * 1024))

@@ -94,6 +94,7 @@ pub async fn guard(State(state): State<Arc<AppState>>, mut req: Request, next: N
                 "Host not allowed. Start layers with --allow-host <name> to permit it.",
             )
                 .into_response(),
+            false,
         );
     }
 
@@ -112,6 +113,7 @@ pub async fn guard(State(state): State<Arc<AppState>>, mut req: Request, next: N
                 if sessions.len() >= MAX_SESSIONS {
                     return secure(
                         (StatusCode::SERVICE_UNAVAILABLE, "too many sessions").into_response(),
+                        false,
                     );
                 }
                 let s = random_token();
@@ -136,19 +138,27 @@ pub async fn guard(State(state): State<Arc<AppState>>, mut req: Request, next: N
         resp.headers_mut()
             .append(header::SET_COOKIE, set_cookie_header(&s));
     }
-    secure(resp)
+    let remote_images = state.connections.iter().any(|c| c.show_remote_images);
+    secure(resp, remote_images)
 }
 
-fn secure(mut resp: Response) -> Response {
+/// Pages may load images from any host only when a connection has
+/// `show_remote_images = true`; otherwise `img-src` stays at this server.
+fn secure(mut resp: Response, remote_images: bool) -> Response {
     let h = resp.headers_mut();
-    h.insert(
-        header::CONTENT_SECURITY_POLICY,
-        HeaderValue::from_static(
-            "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; \
+    // A response that set its own policy (served images) keeps it.
+    if !h.contains_key(header::CONTENT_SECURITY_POLICY) {
+        let csp = format!(
+            "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:{}; \
              connect-src 'self'; \
              form-action 'self'; frame-ancestors 'none'; base-uri 'none'",
-        ),
-    );
+            if remote_images { " https: http:" } else { "" }
+        );
+        h.insert(
+            header::CONTENT_SECURITY_POLICY,
+            HeaderValue::from_str(&csp).expect("policy is ascii"),
+        );
+    }
     h.insert(
         header::X_CONTENT_TYPE_OPTIONS,
         HeaderValue::from_static("nosniff"),

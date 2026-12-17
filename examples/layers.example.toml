@@ -26,3 +26,9 @@ path = "/home/me/data/app.db"   # absolute path of the file; no host, user or pa
 # read_only = true              # open it with mode=ro: nothing can be changed
 # create = true                 # make the file if it does not exist (off by default,
 #                               # so a mistyped path is an error, not a new empty database)
+
+# Show pictures for cells that hold an image path (jpg, png, gif, webp, avif, bmp):
+# image_roots = ["/home/me/data/images"]   # absolute folders; off when not set
+# show_remote_images = true                # also show https://... image URLs; the
+#                                          # browser then loads them from that host
+# Both keys work on any connection above, whatever its engine.

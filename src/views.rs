@@ -5,6 +5,7 @@ use crate::catalog::{
 };
 use crate::config::{ConnConfig, Engine};
 use crate::db::{Cell, ResultSet, ScriptOutcome};
+use crate::images;
 use crate::sql::{Grid, Op};
 use maud::{DOCTYPE, Html as Markup, html};
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
@@ -855,7 +856,43 @@ fn clip(s: &str, max: usize) -> &str {
     s.char_indices().nth(max).map_or(s, |(i, _)| &s[..i])
 }
 
-fn cell(v: &Cell, class: Option<&str>, link: Option<String>) -> Markup {
+/// Where the picture for a cell value comes from, when the connection has
+/// image previews on and the value looks like an image.
+fn image_src(h: &Here, value: &str) -> Option<String> {
+    match images::classify(&h.cfg.image_roots, h.cfg.show_remote_images, value)? {
+        images::Kind::Local => Some(format!(
+            "/img/{}?{}",
+            seg(&h.id),
+            query_string(&[("path", value)])
+        )),
+        images::Kind::Remote => Some(value.to_string()),
+    }
+}
+
+/// The small picture in a grid cell. A fixed box, so loading never moves the rows.
+fn thumb(src: &str, remote: bool) -> Markup {
+    html! {
+        img.thumb src=(src) width="28" height="28" loading="lazy" decoding="async" alt="" draggable="false"
+            referrerpolicy=[remote.then_some("no-referrer")];
+    }
+}
+
+fn cell_class(class: Option<&str>, image: bool) -> Option<String> {
+    match (class, image) {
+        (Some(c), true) => Some(format!("{c} has-img")),
+        (Some(c), false) => Some(c.to_string()),
+        (None, true) => Some("has-img".into()),
+        (None, false) => None,
+    }
+}
+
+fn cell(
+    v: &Cell,
+    class: Option<&str>,
+    link: Option<String>,
+    img: Option<String>,
+    remote: bool,
+) -> Markup {
     let Some(v) = v else {
         return html! { td.null { "NULL" } };
     };
@@ -863,8 +900,9 @@ fn cell(v: &Cell, class: Option<&str>, link: Option<String>) -> Markup {
     let full = clip(v, CELL_MAX);
     let body = html! { (shown) @if shown.len() < v.len() { "…" } };
     html! {
-        td class=[class] data-full=[(shown.len() < v.len()).then_some(full)] data-cut[full.len() < v.len()]
-            title=[(v.chars().count() > 40).then(|| clip(v, 2000))] {
+        td class=[cell_class(class, img.is_some())] data-full=[(shown.len() < v.len()).then_some(full)] data-cut[full.len() < v.len()]
+            title=[(img.is_some() || v.chars().count() > 40).then(|| clip(v, 2000))] {
+            @if let Some(src) = &img { (thumb(src, remote)) }
             @if let Some(href) = link { a.ref href=(href) title="Open the related row" { (body) " ↗" } }
             @else { (body) }
         }
@@ -994,7 +1032,13 @@ fn result_set(
                                     }
                                 }
                                 @for (i, v) in row.iter().enumerate() {
-                                    (cell(v, classes[i], info.and_then(|t| related(h, &t.foreign_keys, sources, row, i))))
+                                    (cell(
+                                        v,
+                                        classes[i],
+                                        info.and_then(|t| related(h, &t.foreign_keys, sources, row, i)),
+                                        v.as_deref().and_then(|v| image_src(h, v)),
+                                        h.cfg.show_remote_images,
+                                    ))
                                 }
                             }
                         }
@@ -1147,6 +1191,12 @@ pub fn row_form(f: &Frame, h: &Here, r: &RowForm) -> Markup {
                                         Some(Some(o)) => { input type="hidden" name=(format!("o.{i}")) value=(utf8_percent_encode(o, NON_ALPHANUMERIC).to_string()); }
                                         Some(None) => { input type="hidden" name=(format!("on.{i}")) value="1"; }
                                         None => {}
+                                    }
+                                    @if let Some(src) = image_src(h, &d.value) {
+                                        a.preview href=(src) target="_blank" rel="noopener noreferrer" title="Open the image" {
+                                            img src=(src) loading="lazy" decoding="async" alt=(format!("Preview of {}", c.name))
+                                                referrerpolicy=[(!src.starts_with("/img/")).then_some("no-referrer")];
+                                        }
                                     }
                                     @if let Some(dv) = &c.default { div.muted.small { "default: " code { (dv) } } }
                                 }

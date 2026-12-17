@@ -202,6 +202,38 @@ are different:
 - **Table actions**: Analyze, Empty (`DELETE FROM`) and Drop. The Connect panel
   for other tools is not offered, since a file has no host or password.
 
+### Image previews
+
+Tables often store where a picture lives: `products/shoe-1.jpg`, `/data/img/a.png`.
+Name the folders those paths point into, and layers shows them:
+
+```toml
+[[connection]]
+name = "catalog"
+engine = "sqlite"
+path = "/home/me/catalog/catalog.db"
+image_roots = ["/home/me/catalog/images"]
+# show_remote_images = true   # also show https://… image URLs
+```
+
+- **Grid**: a cell whose text ends in an image extension (`.jpg`, `.jpeg`, `.png`,
+  `.gif`, `.webp`, `.avif`, `.bmp`) gets a small lazy-loaded thumbnail in front of
+  the text, which stays in the cell and on hover. Click it for a larger preview;
+  `Esc` or a click outside closes it. Thumbnails have a fixed size, so rows do
+  not jump while pictures load.
+- **Row page**: the edit page shows a larger preview under the field.
+- **Relative paths** are looked up under each root in turn; absolute paths work
+  when they point inside a root. A file that cannot be found leaves the text
+  alone and shows a blank thumbnail.
+- **Remote URLs** are shown only with `show_remote_images = true`. The browser
+  then fetches them from whatever host the data names (it sends no `Referer`),
+  so turn it on only for data you trust. layers itself never fetches a URL.
+- The thumbnail is the full file scaled down by the browser. Folders of very
+  large photos make a heavy page; use a smaller page size.
+
+Pictures come from `GET /img/<connection>?path=<cell value>`, which is read-only
+and refuses anything that is not an image inside a root (see Security notes).
+
 ### Connect other tools
 
 ![Connect panel with a shell command that writes an env file and a prompt for a coding agent](docs/screenshots/connect.png)
@@ -233,6 +265,8 @@ Saved connections live in a TOML file with one `[[connection]]` block each. See
 | `path` | SQLite | | Absolute path of the database file. Replaces host, port, user, password and database, which are not allowed with SQLite |
 | `read_only` | no | `false` | SQLite: open the file read-only (`mode=ro`) |
 | `create` | no | `false` | SQLite: create the file if it is missing. Cannot be combined with `read_only` |
+| `image_roots` | no | none | List of absolute folders. Cells holding a path to an image inside one of them show a preview. Without it, local previews are off. See [Image previews](#image-previews) |
+| `show_remote_images` | no | `false` | Show `http(s)` image URLs in cells as pictures. Your browser then loads them straight from the host in the URL |
 
 layers reads the file at startup. Restart it after a change.
 
@@ -273,6 +307,21 @@ Treat it like a database client with a web front end.
   can open or create other files, as it can in any SQLite shell. Use
   `read_only = true` for files you only want to look at. layers still listens
   on 127.0.0.1 only.
+- **Image previews** are off unless a connection sets `image_roots`. The file
+  route resolves each request to its real path (`..` and symlinks followed)
+  and serves it only if that path is inside a real root, is a regular file of
+  at most 20 MB, and starts with the magic bytes of a JPEG, PNG, GIF, WebP,
+  AVIF or BMP. The file name is not trusted: a `.jpg` that holds text, and
+  SVG (which can carry script), get a 404, as does everything else that
+  fails; the 404 never says why or repeats the path. Responses carry
+  `Content-Type` from the sniffed type, `X-Content-Type-Options: nosniff`,
+  `Content-Security-Policy: default-src 'none'` and
+  `Cross-Origin-Resource-Policy: same-origin`, and need the same session and
+  token as every page. The route only reads. Because a cell value is the
+  path, whoever can write to the database can make layers show any image under
+  a root, so do not point a root at a folder with pictures you would not
+  show to yourself. `show_remote_images = true` widens the page's `img-src`
+  to `http:` and `https:`.
 - **Passwords** are never logged or shown. Connections opened from the form
   are kept in memory only. The server never sends a stored password to the
   browser. Keep your config file private (`chmod 600`; layers
