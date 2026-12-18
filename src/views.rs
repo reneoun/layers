@@ -138,6 +138,15 @@ impl Here {
 
 const FAVICON: &str = "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Crect x='1' y='2' width='14' height='3' rx='1' fill='%234f7cff'/%3E%3Crect x='1' y='6.5' width='14' height='3' rx='1' fill='%237a9bff'/%3E%3Crect x='1' y='11' width='14' height='3' rx='1' fill='%23a6bcff'/%3E%3C/svg%3E";
 
+/// The star toggle for one table. The page script reads the starred list from
+/// this browser's storage and sets `aria-pressed`; the server keeps no state.
+fn star(name: &str, class: &str) -> Markup {
+    html! {
+        button type="button" class=(class) data-star=(name) aria-pressed="false"
+            aria-label=(format!("Star {name}")) title="Star" { (icon(I_STAR)) }
+    }
+}
+
 fn icon(path: &'static str) -> Markup {
     html! {
         svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
@@ -148,6 +157,8 @@ const I_SIDE: &str = r#"<rect x="3" y="4" width="18" height="16" rx="2"/><path d
 const I_BOOK: &str =
     r#"<path d="M5 19V5a2 2 0 0 1 2-2h12v18H7a2 2 0 0 1-2-2Zm0 0a2 2 0 0 1 2-2h12"/>"#;
 const I_PLUG: &str = r#"<path d="M9 2v6M15 2v6M6 8h12v3a6 6 0 0 1-12 0ZM12 17v5"/>"#;
+const I_STAR: &str =
+    r#"<path d="m12 3 2.7 5.6 6.1.9-4.4 4.3 1 6.1-5.4-2.9-5.4 2.9 1-6.1-4.4-4.3 6.1-.9Z"/>"#;
 const I_PLAY: &str = r#"<path d="M7 4v16l13-8Z" fill="currentColor"/>"#;
 const I_EXPAND: &str = r#"<path d="m7 15 5 5 5-5M7 9l5-5 5 5"/>"#;
 const I_COLLAPSE: &str = r#"<path d="m7 20 5-5 5 5M7 4l5 5 5-5"/>"#;
@@ -224,6 +235,7 @@ fn sidebar(f: &Frame) -> Markup {
                     (tree_controls("side"))
                 }
                 nav.tables aria-label="Tables" {
+                    div #side-pins {}
                     ul #side-tables {
                         @for (name, kind) in &h.tables {
                             li data-name=(name) {
@@ -232,6 +244,7 @@ fn sidebar(f: &Frame) -> Markup {
                                     span { (name) }
                                     @if kind != "table" { small { (kind) } }
                                 }
+                                (star(name, "star"))
                             }
                         }
                     }
@@ -612,7 +625,12 @@ fn title(h: &Here, active: &str) -> Markup {
         h.schema.as_deref().unwrap_or_default(),
         h.table.as_deref().unwrap_or_default(),
     );
-    html! { div.titlebar { h1 { (table) } (tabs(&h.table_href(schema, table), active)) } }
+    html! {
+        div.titlebar {
+            div.heading { h1 { (table) } (star(table, "star big")) }
+            (tabs(&h.table_href(schema, table), active))
+        }
+    }
 }
 
 fn column_badges(h: &Here, info: &TableInfo, c: &Column) -> Markup {
@@ -1225,6 +1243,19 @@ pub fn row_form(f: &Frame, h: &Here, r: &RowForm) -> Markup {
 mod tests {
     use super::*;
     use crate::sql::Cond;
+
+    #[test]
+    fn star_button_is_labelled_and_escaped() {
+        let out = star("a<b>\"c", "star").into_string();
+        assert!(out.contains(r#"data-star="a&lt;b&gt;&quot;c""#), "{out}");
+        assert!(
+            out.contains(r#"aria-label="Star a&lt;b&gt;&quot;c""#),
+            "{out}"
+        );
+        assert!(out.contains(r#"aria-pressed="false""#), "{out}");
+        assert!(out.contains(r#"type="button""#), "{out}");
+        assert!(!out.contains("<b>"), "{out}");
+    }
 
     #[test]
     fn encodes_segments() {
