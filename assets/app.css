@@ -16,6 +16,7 @@
   --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   --top: 46px;
   --side: 264px;
+  --star: #b7791f;
   color-scheme: light;
 }
 @media (prefers-color-scheme: dark) {
@@ -31,6 +32,7 @@
     --danger: #ff7d90;
     --danger-text: #1c0d10;
     --danger-soft: #3a1f26;
+    --star: #f2c14e;
     --shadow: 0 8px 28px rgb(0 0 0 / .55);
     color-scheme: dark;
   }
@@ -139,6 +141,24 @@ nav.tables a[aria-current] { background: var(--accent-soft); color: var(--accent
 .count { font-size: .78em; color: var(--muted); background: var(--bg); border-radius: 99px; padding: 0 .45rem; margin-left: auto; }
 .chevron { width: .45rem; height: .45rem; border: solid var(--muted); border-width: 0 1.6px 1.6px 0; transform: rotate(-45deg); flex: none; margin: 0 .15rem; }
 [aria-expanded=true] > .chevron { transform: rotate(45deg); }
+/* starred and recently visited */
+nav.tables li:is([data-name], [data-pin]) { display: flex; align-items: center; gap: .1rem; border-radius: 6px; }
+nav.tables li:is([data-name], [data-pin]) > a { flex: 1; min-width: 0; }
+nav.tables button.star { flex: none; width: auto; padding: .2rem .3rem; color: var(--muted); opacity: 0; }
+nav.tables li:is(:hover, :focus-within) > button.star, nav.tables button.star:is([aria-pressed=true], :focus-visible) { opacity: 1; }
+button.star svg { display: block; }
+nav.tables button.star[aria-pressed=true], button.star.big[aria-pressed=true] { color: var(--star); }
+button.star[aria-pressed=true] svg { fill: currentColor; }
+@media (hover: none) { nav.tables button.star { opacity: 1; } }
+.pins { margin-bottom: .5rem; padding-bottom: .4rem; border-bottom: 1px solid var(--line); }
+.pins-head { display: flex; align-items: center; gap: .2rem; }
+.pins-head .pins-toggle { flex: 1; min-width: 0; font-size: .78rem; font-weight: 600; color: var(--muted); text-transform: uppercase; letter-spacing: .03em; }
+nav.tables .pins-head .pins-clear { width: auto; flex: none; font-size: .78rem; color: var(--muted); padding: .2rem .45rem; }
+nav.tables .pins-head .pins-clear:hover { color: var(--text); }
+.titlebar .heading { display: flex; align-items: center; gap: .3rem; min-width: 0; }
+button.star.big { border: 0; background: none; padding: .25rem; color: var(--muted); border-radius: 6px; }
+button.star.big:hover { background: var(--accent-soft); color: var(--text); }
+button.star.big svg { width: 18px; height: 18px; }
 #scrim { display: none; }
 .side-hidden body { grid-template-columns: 0 minmax(0, 1fr); }
 .side-hidden #side { display: none; }
