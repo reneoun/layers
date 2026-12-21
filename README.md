@@ -246,6 +246,53 @@ The Connect panel gives you a shell command that asks for the password and
 writes an env file, and a prompt that tells a coding agent how to use it. Both
 are plain text to copy, without the password.
 
+### Storage
+
+![Storage page: database size split into data, indexes and TOAST, largest tables, and size growth with a dashed projection](docs/screenshots/storage.png)
+
+The **Storage** link in the side panel and on the table list opens a page per
+database. It works on PostgreSQL, MySQL and SQLite, uses read-only catalog
+queries with a 5 second time limit, and prefers estimates over `COUNT(*)`.
+
+- **Volume now**: total size, split into table data, indexes and TOAST
+  (PostgreSQL) or the rest, the largest tables (click one to open it), and the
+  size per schema and per database. Row counts are marked "estimated" unless
+  they were counted (small SQLite files only).
+- **Growth**: databases keep no size history, so layers can record it (see
+  below): total size over time, the fastest growing tables (absolute and %),
+  and a straight-line projection once there are at least 6 snapshots over 12
+  hours. The projection is drawn dashed and labelled as one.
+- **Free space**, as far as each engine can tell:
+  - SQLite: file size, page size, free pages (what `VACUUM` gives back) and the
+    free space of the disk holding the file.
+  - PostgreSQL: space held by dead rows, estimated from `pg_stat_all_tables`.
+  - MySQL: `DATA_FREE` per table.
+  - The free disk space of a PostgreSQL or MySQL server is not visible over SQL
+    without superuser file functions, which layers does not use, so it shows
+    as unknown.
+- **Database server**: version, uptime, role (primary or replica), connections,
+  encoding and collation, memory settings, and the data directory when the user
+  may read it. Anything the user may not read shows as "not available
+  (permission)"; the page never fails because of it.
+- **This machine**: OS, kernel, CPU, memory, load and disk usage of the machine
+  that runs layers. That is only the database's machine when the database is
+  local, and the page says so.
+
+**Size history.** Start layers with `--history` to record a snapshot of each
+saved connection's database every hour, or give an interval: `--history 6h`.
+Without it, the Storage page has a "Record a snapshot now" button. Snapshots
+are kept in `~/.local/share/layers/history.sqlite` (change it with
+`--history-file`), created with mode 600 in a folder with mode 700. They hold
+table names, sizes and estimated row counts, never row data. All samples of the
+last 90 days are kept, then one a day, for up to two years. A database you
+record by hand is included in the timer from then on. Connections opened from
+the form get no history.
+
+**Who sees "This machine".** Anyone who can open layers (and has the token, if
+one is set) can see it. It is shown on a loopback bind only; `--host-info`
+shows it on other binds and `--no-host-info` hides it always. With it hidden,
+the SQLite disk space is hidden too.
+
 ### Light and dark
 
 ![A MySQL table in dark mode](docs/screenshots/dark.png)
@@ -280,6 +327,10 @@ layers reads the file at startup. Restart it after a change.
 | `--bind <addr>` | `LAYERS_BIND` | `127.0.0.1:7290` | Address and port to listen on |
 | `--token <secret>` | `LAYERS_TOKEN` | none | Ask for this token before showing any page |
 | `--allow-host <name>` | | | Extra host name accepted in the `Host` header (repeatable) |
+| `--history [interval]` | `LAYERS_HISTORY` | off | Record database sizes on a timer for the Storage page; `1h` when no interval is given, at least `5m` |
+| `--history-file <path>` | `LAYERS_HISTORY_FILE` | `~/.local/share/layers/history.sqlite` | Where size snapshots are kept (`$XDG_DATA_HOME` is honoured) |
+| `--no-host-info` | `LAYERS_NO_HOST_INFO` | | Never show this machine's OS, CPU, memory and disks |
+| `--host-info` | | | Show them also when not bound to loopback |
 
 ## Security notes
 
@@ -333,6 +384,10 @@ Treat it like a database client with a web front end.
 - The **SQL library** keeps the text of queries you run in the browser's local
   storage, including any values in them. Clear it on a shared computer.
   Starred and recently visited table names are kept there too.
+- The **Storage** page shows this machine's OS, CPU, memory and mounted disks
+  to anyone who can open layers, on a loopback bind only unless you pass
+  `--host-info`. Turn it off with `--no-host-info`. Size snapshots stay in a
+  local file with mode 600 and hold names and sizes, never row data.
 - There is no TLS. If you expose layers beyond your machine, put it behind a
   reverse proxy with TLS and set a token.
 - The SQL editor runs whatever you type. "Read-only" is a safety
@@ -345,7 +400,10 @@ cargo test                    # unit tests
 ```
 
 The integration tests need throwaway databases. They create and drop their
-own tables (prefix `layers_t`), so never point them at real data:
+own tables (prefix `layers_t`, and `st_` for the Storage tests), so never point
+them at real data. The PostgreSQL Storage test also creates a role
+`layers_limited` and briefly revokes `SELECT` on `pg_stat_all_tables` from
+`PUBLIC` to check the permission messages:
 
 ```sh
 docker run -d --name layers-test-pg -e POSTGRES_USER=tester -e POSTGRES_PASSWORD=testpw \
@@ -378,7 +436,7 @@ Planned, **not built yet**:
 - **Plugin system**: add pages, actions and column renderers without forking.
 - **AI-assisted SQL**: describe what you want, get a query to review, using a
   model and key you bring yourself.
-- **Charts and visualisation** of query results.
+- **Charts and visualisation** of query results (storage charts are built).
 - Personalisation: themes and saved layouts.
 - CSV import, and export as SQL or JSON.
 - Editing several rows at once.

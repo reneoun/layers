@@ -820,6 +820,41 @@ const layers = (() => {
     else if (ev.key === "Tab") { ev.preventDefault(); $("button", viewer.node).focus(); }
   }, true);
 
+  // ---- chart readouts ---------------------------------------------------------------
+  // Charts are drawn on the server; marks with data-tip show their value on
+  // hover and on keyboard focus. The value is also in a label or table view.
+
+  let tip = null;
+  function showTip(mark, x, y) {
+    tip ??= document.body.appendChild(el("div", { id: "tip", role: "status" }));
+    tip.textContent = mark.dataset.tip;
+    tip.hidden = false;
+    const box = tip.getBoundingClientRect();
+    tip.style.left = `${Math.max(4, Math.min(x + 12, innerWidth - box.width - 4))}px`;
+    tip.style.top = `${Math.max(4, y - box.height - 10)}px`;
+    const chart = mark.closest("svg.linechart");
+    if (chart && mark.dataset.x) {
+      chart.classList.add("hover");
+      for (const end of ["x1", "x2"]) $(".crosshair", chart).setAttribute(end, mark.dataset.x);
+    }
+  }
+  function hideTip() {
+    if (tip) tip.hidden = true;
+    $$("svg.linechart.hover").forEach((c) => c.classList.remove("hover"));
+  }
+  document.addEventListener("pointermove", (ev) => {
+    const mark = ev.target.closest?.("[data-tip]");
+    if (mark) showTip(mark, ev.clientX, ev.clientY);
+    else if (tip && !tip.hidden) hideTip();
+  });
+  document.addEventListener("focusin", (ev) => {
+    const mark = ev.target.closest?.("[data-tip]");
+    if (!mark) return hideTip();
+    const r = mark.getBoundingClientRect();
+    showTip(mark, r.left + r.width / 2, r.top);
+  });
+  document.addEventListener("keydown", (ev) => { if (ev.key === "Escape" && tip && !tip.hidden) hideTip(); });
+
   // ---- shared page behaviour --------------------------------------------------------
 
   const GUARDED = "#results thead a, #results .pager a, #results .filters a";
