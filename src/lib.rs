@@ -4,6 +4,8 @@ pub mod catalog;
 pub mod charts;
 pub mod config;
 pub mod db;
+pub mod graph;
+pub mod graph_page;
 pub mod history;
 pub mod images;
 pub mod parse;
@@ -168,6 +170,7 @@ pub fn app(state: Arc<AppState>) -> Router {
         .route("/t/{conn}/{db}/{schema}", post(web::tables_action))
         .route("/q/{conn}/{db}", get(web::sql_get).post(web::sql_post))
         .route("/q/{conn}/{db}/export.csv", post(web::sql_export))
+        .route("/g/{conn}/{db}", get(web::graph))
         .route("/s/{conn}/{db}", get(web::storage))
         .route("/s/{conn}/{db}/snapshot", post(web::snapshot))
         .route("/img/{conn}", get(web::image))
