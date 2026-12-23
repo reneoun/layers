@@ -4,6 +4,8 @@ use crate::AppState;
 use crate::catalog::{TableInfo, table_action_sql, table_actions};
 use crate::config::{ConnConfig, Engine};
 use crate::db::{Cell, Pool, Scope, ScriptOutcome};
+use crate::graph::Graph;
+use crate::graph_page::{self, Ask, Ready, Scene};
 use crate::parse;
 use crate::session::{Session, Sid, eq_secret, random_token, set_cookie_header};
 use crate::sql::{self, Cond, Grid, Op};
@@ -254,7 +256,7 @@ fn html(m: maud::Html) -> Html<String> {
 // ---- static assets --------------------------------------------------------
 
 /// Name, content type and body.
-pub const ASSETS: [(&str, &str, &str); 5] = [
+pub const ASSETS: [(&str, &str, &str); 6] = [
     ("app.css", "text/css", include_str!("../assets/app.css")),
     (
         "boot.js",
@@ -275,6 +277,11 @@ pub const ASSETS: [(&str, &str, &str); 5] = [
         "connect.js",
         "text/javascript",
         include_str!("../assets/connect.js"),
+    ),
+    (
+        "graph.js",
+        "text/javascript",
+        include_str!("../assets/graph.js"),
     ),
 ];
 
@@ -1552,6 +1559,57 @@ pub async fn storage(
         },
     ))
     .into_response()
+}
+
+/// Tables and their foreign keys as a drawing. Reads the catalog only.
+pub async fn graph(
+    State(state): St,
+    Extension(sid): Ext,
+    Path((conn, db)): Path<(String, String)>,
+    RawQuery(raw): RawQuery,
+) -> Response {
+    let ctx = Ctx::new(state, sid);
+    let t = tri!(ctx.target(&conn));
+    let q = query(raw);
+    let schema = match t.cfg.engine {
+        Engine::Postgres => q.get("schema").unwrap_or("public").to_string(),
+        Engine::Mysql => db.clone(),
+        Engine::Sqlite => "main".into(),
+    };
+    let ask = Ask::parse(&q, schema.clone());
+    let here = ctx.here(&t, Some(&db), Some(&schema), ask.table.as_deref());
+    let pool = ctx.pool(&t, Some(&db));
+    let (here, relations) = tokio::join!(here, pool.relations(&schema));
+    let here = tri!(here);
+    let ready = match storage::Panel::from_result(relations) {
+        storage::Panel::Ready(r) => {
+            let graph = Graph::build(r, ask.guess);
+            let Some(scene) = Scene::build(&graph, &ask) else {
+                return ctx.fail(StatusCode::NOT_FOUND, "Table not found.");
+            };
+            storage::Panel::Ready(Ready { graph, scene })
+        }
+        storage::Panel::Denied => storage::Panel::Denied,
+        storage::Panel::Missing(e) => storage::Panel::Missing(e),
+    };
+    if let (Some("1"), Some(r)) = (q.get("svg"), ready.ready()) {
+        let name = ask.table.as_deref().unwrap_or(&schema);
+        let safe = |c: char| if c.is_ascii_alphanumeric() { c } else { '-' };
+        let name: String = name.chars().map(safe).collect();
+        return (
+            [
+                (header::CONTENT_TYPE, "image/svg+xml".to_string()),
+                (
+                    header::CONTENT_DISPOSITION,
+                    format!("attachment; filename=\"{name}-graph.svg\""),
+                ),
+            ],
+            graph_page::svg_file(&r.graph, &r.scene, &ask),
+        )
+            .into_response();
+    }
+    let f = ctx.frame("Graph", Some(here.clone()));
+    html(graph_page::graph(&f, &here, &ask, &ready)).into_response()
 }
 
 /// Record one size snapshot now. Reads the catalog; writes only the history file.

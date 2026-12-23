@@ -38,6 +38,15 @@ pub fn storage_path(conn: &str, db: &str, schema: Option<&str>) -> String {
     let q = schema.map(|s| format!("?schema={}", seg(s)));
     format!("/s/{}/{}{}", seg(conn), seg(db), q.unwrap_or_default())
 }
+pub fn graph_path(conn: &str, db: &str, schema: Option<&str>, table: Option<&str>) -> String {
+    let pairs: Vec<(&str, &str)> = [("schema", schema), ("table", table)]
+        .into_iter()
+        .filter_map(|(k, v)| Some((k, v?)))
+        .collect();
+    let q = query_string(&pairs);
+    let sep = if q.is_empty() { "" } else { "?" };
+    format!("/g/{}/{}{sep}{q}", seg(conn), seg(db))
+}
 pub fn sql_path(conn: &str, db: &str, schema: Option<&str>) -> String {
     let q = schema.map(|s| format!("?schema={}", seg(s)));
     format!("/q/{}/{}{}", seg(conn), seg(db), q.unwrap_or_default())
@@ -118,7 +127,7 @@ pub struct Here {
 }
 
 impl Here {
-    fn postgres(&self) -> bool {
+    pub fn postgres(&self) -> bool {
         self.cfg.engine == Engine::Postgres
     }
     fn schema_href(&self, schema: &str) -> String {
@@ -131,6 +140,14 @@ impl Here {
     }
     pub fn table_href(&self, schema: &str, table: &str) -> String {
         format!("{}/{}", self.schema_href(schema), seg(table))
+    }
+    pub fn graph_href(&self, table: Option<&str>) -> String {
+        graph_path(
+            &self.id,
+            self.db.as_deref().unwrap_or_default(),
+            self.schema.as_deref().filter(|_| self.postgres()),
+            table,
+        )
     }
     fn storage_href(&self) -> String {
         storage_path(
@@ -239,8 +256,9 @@ fn sidebar(f: &Frame) -> Markup {
             }
             @if let Some(h) = here { @if let Some(schema) = &h.schema {
                 nav.sidelinks aria-label="Schema" {
-                    a href=(h.schema_href(schema)) { "All tables" }
+                    a href=(h.schema_href(schema)) { "Tables" }
                     a href=(h.sql_href()) { "SQL" }
+                    a href=(h.graph_href(None)) { "Graph" }
                     a href=(h.storage_href()) { "Storage" }
                 }
                 div.sidefilter {
@@ -282,7 +300,7 @@ pub fn layout(f: &Frame, body: Markup) -> Markup {
                 link rel="icon" href=(FAVICON);
                 link rel="stylesheet" href=(format!("/static/app.css?v={v}"));
                 script src=(format!("/static/boot.js?v={v}")) {}
-                @for name in ["app", "library", "connect"] {
+                @for name in ["app", "library", "connect", "graph"] {
                     script src=(format!("/static/{name}.js?v={v}")) defer {}
                 }
             }
@@ -573,6 +591,7 @@ pub fn tables(f: &Frame, h: &Here, items: &[TableEntry], objects: &[ObjectGroup]
                 @for (label, sql) in create_templates(h.cfg.engine, schema) {
                     a.btn.ghost href=(h.sql_href()) data-sql=(sql) { "+ " (label) }
                 }
+                a.btn.ghost href=(h.graph_href(None)) { "Graph" }
                 a.btn.ghost href=(h.storage_href()) { "Storage" }
             }
             @if items.is_empty() {
@@ -620,12 +639,13 @@ pub fn tables(f: &Frame, h: &Here, items: &[TableEntry], objects: &[ObjectGroup]
 
 // ---- structure -------------------------------------------------------------
 
-fn tabs(base: &str, active: &str) -> Markup {
+fn tabs(h: &Here, base: &str, active: &str) -> Markup {
     html! {
         nav.tabs aria-label="Table" {
             @for (key, label, href) in [
                 ("data", "Data", format!("{base}/data")),
                 ("structure", "Structure", base.to_string()),
+                ("graph", "Graph", h.graph_href(h.table.as_deref())),
                 ("new", "New row", format!("{base}/edit")),
             ] {
                 a href=(href) aria-current=[(key == active).then_some("page")] { (label) }
@@ -634,7 +654,7 @@ fn tabs(base: &str, active: &str) -> Markup {
     }
 }
 
-fn title(h: &Here, active: &str) -> Markup {
+pub fn title(h: &Here, active: &str) -> Markup {
     let (schema, table) = (
         h.schema.as_deref().unwrap_or_default(),
         h.table.as_deref().unwrap_or_default(),
@@ -642,7 +662,7 @@ fn title(h: &Here, active: &str) -> Markup {
     html! {
         div.titlebar {
             div.heading { h1 { (table) } (star(table, "star big")) }
-            (tabs(&h.table_href(schema, table), active))
+            (tabs(h, &h.table_href(schema, table), active))
         }
     }
 }

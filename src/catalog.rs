@@ -295,7 +295,279 @@ fn groups(rows: Rows) -> Vec<(String, Rows)> {
     out
 }
 
+/// A foreign key with the schema and table it belongs to.
+pub type OwnedKey = (String, String, ForeignKey);
+
+/// One table as the graph needs it: names and types, nothing about rows.
+#[derive(Clone, Debug, Default)]
+pub struct GraphTable {
+    pub schema: String,
+    pub name: String,
+    /// `table`, `view`, ...
+    pub kind: String,
+    /// Name, type, part of the primary key.
+    pub columns: Vec<(String, String, bool)>,
+}
+
+/// Every table and foreign key that a graph can reach.
+#[derive(Clone, Debug, Default)]
+pub struct Relations {
+    pub tables: Vec<GraphTable>,
+    pub keys: Vec<OwnedKey>,
+}
+
+fn pg_foreign_keys(filter: &str) -> String {
+    format!(
+        "SELECT c.conname::text, \
+           (SELECT json_agg(a.attname ORDER BY k.n)::text \
+              FROM unnest(c.conkey) WITH ORDINALITY k(att, n) \
+              JOIN pg_attribute a ON a.attrelid = c.conrelid AND a.attnum = k.att), \
+           rn.nspname::text, rc.relname::text, \
+           (SELECT json_agg(a.attname ORDER BY k.n)::text \
+              FROM unnest(c.confkey) WITH ORDINALITY k(att, n) \
+              JOIN pg_attribute a ON a.attrelid = c.confrelid AND a.attnum = k.att), \
+           sn.nspname::text, sc.relname::text \
+         FROM pg_constraint c JOIN pg_class rc ON rc.oid = c.confrelid \
+         JOIN pg_namespace rn ON rn.oid = rc.relnamespace \
+         JOIN pg_class sc ON sc.oid = c.conrelid \
+         JOIN pg_namespace sn ON sn.oid = sc.relnamespace \
+         WHERE c.contype = 'f' AND {filter} ORDER BY 6, 7, 1"
+    )
+}
+
+fn pg_foreign_key(r: &[Cell]) -> OwnedKey {
+    let key = ForeignKey {
+        name: text(&r[0]),
+        columns: json_list(&r[1]),
+        ref_schema: text(&r[2]),
+        ref_table: text(&r[3]),
+        ref_columns: json_list(&r[4]),
+    };
+    (text(&r[5]), text(&r[6]), key)
+}
+
+fn my_foreign_keys(filter: &str) -> String {
+    format!(
+        "SELECT CAST(CONSTRAINT_NAME AS CHAR), CAST(COLUMN_NAME AS CHAR), \
+           CAST(REFERENCED_TABLE_SCHEMA AS CHAR), CAST(REFERENCED_TABLE_NAME AS CHAR), \
+           CAST(REFERENCED_COLUMN_NAME AS CHAR), CAST(TABLE_SCHEMA AS CHAR), CAST(TABLE_NAME AS CHAR) \
+         FROM information_schema.KEY_COLUMN_USAGE \
+         WHERE REFERENCED_TABLE_NAME IS NOT NULL AND {filter} \
+         ORDER BY TABLE_SCHEMA, TABLE_NAME, CONSTRAINT_NAME, ORDINAL_POSITION"
+    )
+}
+
+/// Join the one-row-per-column list of MySQL into one entry per key.
+fn my_fold_keys(rows: Rows) -> Vec<OwnedKey> {
+    let mut out: Vec<OwnedKey> = Vec::new();
+    for r in rows {
+        let (name, schema, table) = (text(&r[0]), text(&r[5]), text(&r[6]));
+        match out.last_mut() {
+            Some((s, t, k)) if *s == schema && *t == table && k.name == name => {
+                k.columns.push(text(&r[1]));
+                k.ref_columns.push(text(&r[4]));
+            }
+            _ => out.push((
+                schema,
+                table,
+                ForeignKey {
+                    name,
+                    columns: vec![text(&r[1])],
+                    ref_schema: text(&r[2]),
+                    ref_table: text(&r[3]),
+                    ref_columns: vec![text(&r[4])],
+                },
+            )),
+        }
+    }
+    out
+}
+
+/// Join one-row-per-column results (schema, table, kind, column, type, key)
+/// into one entry per table.
+fn fold_tables(rows: Rows) -> Vec<GraphTable> {
+    let mut out: Vec<GraphTable> = Vec::new();
+    for r in rows {
+        let (schema, name) = (text(&r[0]), text(&r[1]));
+        if out
+            .last()
+            .is_none_or(|t| t.schema != schema || t.name != name)
+        {
+            out.push(GraphTable {
+                schema,
+                name,
+                kind: text(&r[2]),
+                columns: vec![],
+            });
+        }
+        if let (Some(column), Some(t)) = (&r[3], out.last_mut()) {
+            t.columns
+                .push((column.clone(), text(&r[4]), r[5].as_deref() == Some("true")));
+        }
+    }
+    out
+}
+
+const MY_SYSTEM: &str = "('mysql', 'sys', 'performance_schema', 'information_schema')";
+
 impl Pool {
+    /// Tables, columns and foreign keys for the graph of `schema`, in a fixed
+    /// number of catalog queries however many tables there are. Keys that
+    /// lead to other schemas bring those schemas' tables along.
+    pub async fn relations(&self, schema: &str) -> Result<Relations, String> {
+        let keys = match self.engine() {
+            Engine::Postgres => {
+                // Copies of a key on the partitions of a table are left out.
+                let q = pg_foreign_keys("c.conparentid = 0 AND sn.nspname !~ '^pg_'");
+                let rows = self.catalog(&q, vec![]).await?;
+                rows.iter().map(|r| pg_foreign_key(r)).collect()
+            }
+            Engine::Mysql => {
+                let q = my_foreign_keys("(TABLE_SCHEMA = ? OR REFERENCED_TABLE_SCHEMA = ?)");
+                let me = Some(schema.to_string());
+                let keys = my_fold_keys(self.catalog(&q, vec![me.clone(), me]).await?);
+                if keys
+                    .iter()
+                    .all(|(s, _, k)| s == schema && k.ref_schema == schema)
+                {
+                    keys
+                } else {
+                    // Another database is involved, and a path may go on from there.
+                    let q = my_foreign_keys(&format!("TABLE_SCHEMA NOT IN {MY_SYSTEM}"));
+                    my_fold_keys(self.catalog(&q, vec![]).await?)
+                }
+            }
+            Engine::Sqlite => return self.lite_relations().await,
+        };
+        let mut schemas = vec![schema.to_string()];
+        for (s, _, k) in &keys {
+            for name in [s, &k.ref_schema] {
+                if !schemas.contains(name) {
+                    schemas.push(name.clone());
+                }
+            }
+        }
+        let tables = match self.engine() {
+            Engine::Postgres => {
+                let q = "SELECT n.nspname::text, c.relname::text, \
+                       CASE WHEN c.relispartition THEN 'partition' \
+                            WHEN c.relkind = 'v' THEN 'view' WHEN c.relkind = 'm' THEN 'materialized view' \
+                            WHEN c.relkind = 'f' THEN 'foreign table' ELSE 'table' END, \
+                       a.attname::text, format_type(a.atttypid, a.atttypmod), \
+                       COALESCE(a.attnum = ANY((i.indkey::int2[])[0:i.indnkeyatts - 1]), false)::text \
+                     FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace \
+                     LEFT JOIN pg_attribute a ON a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped \
+                     LEFT JOIN pg_index i ON i.indrelid = c.oid AND i.indisprimary \
+                     WHERE c.relkind IN ('r','p','v','m','f') \
+                       AND n.nspname IN (SELECT json_array_elements_text($1::json)) \
+                     ORDER BY n.nspname, c.relname, a.attnum";
+                let names = serde_json::to_string(&schemas).unwrap_or_default();
+                let mut tables = fold_tables(self.catalog(q, vec![Some(names)]).await?);
+                // Partitions are part of their parent unless a key names one.
+                tables.retain(|t| {
+                    t.kind != "partition"
+                        || keys.iter().any(|(s, n, k)| {
+                            (*s == t.schema && *n == t.name)
+                                || (k.ref_schema == t.schema && k.ref_table == t.name)
+                        })
+                });
+                tables
+            }
+            _ => {
+                let marks = vec!["?"; schemas.len()].join(", ");
+                let names: Vec<Cell> = schemas.iter().cloned().map(Some).collect();
+                let q = format!(
+                    "SELECT CAST(c.TABLE_SCHEMA AS CHAR), CAST(c.TABLE_NAME AS CHAR), \
+                       CAST(CASE t.TABLE_TYPE WHEN 'BASE TABLE' THEN 'table' ELSE 'view' END AS CHAR), \
+                       CAST(c.COLUMN_NAME AS CHAR), CAST(c.COLUMN_TYPE AS CHAR), \
+                       CAST(IF(c.COLUMN_KEY = 'PRI', 'true', 'false') AS CHAR) \
+                     FROM information_schema.COLUMNS c JOIN information_schema.TABLES t \
+                       ON t.TABLE_SCHEMA = c.TABLE_SCHEMA AND t.TABLE_NAME = c.TABLE_NAME \
+                     WHERE c.TABLE_SCHEMA IN ({marks}) \
+                     ORDER BY c.TABLE_SCHEMA, c.TABLE_NAME, c.ORDINAL_POSITION"
+                );
+                fold_tables(self.catalog(&q, names).await?)
+            }
+        };
+        Ok(Relations { tables, keys })
+    }
+
+    async fn lite_relations(&self) -> Result<Relations, String> {
+        const NAMED: &str = "m.name NOT LIKE 'sqlite\\_%' ESCAPE '\\'";
+        let columns = |kind: &str| {
+            format!(
+                "SELECT 'main', CAST(m.name AS TEXT), CAST(m.type AS TEXT), CAST(p.name AS TEXT), \
+                   lower(CAST(p.type AS TEXT)), CASE WHEN p.pk > 0 THEN 'true' ELSE 'false' END \
+                 FROM sqlite_schema m LEFT JOIN pragma_table_xinfo(m.name) p ON p.hidden <> 1 \
+                 WHERE m.type = '{kind}' AND {NAMED} ORDER BY m.name, p.cid"
+            )
+        };
+        let mut tables = fold_tables(self.catalog(&columns("table"), vec![]).await?);
+        // A view over a dropped table makes its column list fail; keep the names.
+        let views = match self.catalog(&columns("view"), vec![]).await {
+            Ok(rows) => rows,
+            Err(_) => {
+                self.catalog(
+                    &format!(
+                        "SELECT 'main', CAST(m.name AS TEXT), 'view', NULL, NULL, NULL \
+                         FROM sqlite_schema m WHERE m.type = 'view' AND {NAMED}"
+                    ),
+                    vec![],
+                )
+                .await?
+            }
+        };
+        tables.extend(fold_tables(views));
+        let rows = self
+            .catalog(
+                &format!(
+                    "SELECT CAST(m.name AS TEXT), CAST(f.id AS TEXT), CAST(f.\"table\" AS TEXT), \
+                       CAST(f.\"from\" AS TEXT), CAST(f.\"to\" AS TEXT), CAST(f.seq AS TEXT) \
+                     FROM sqlite_schema m JOIN pragma_foreign_key_list(m.name) f \
+                     WHERE m.type = 'table' AND {NAMED} ORDER BY m.name, f.id, f.seq"
+                ),
+                vec![],
+            )
+            .await?;
+        let mut keys: Vec<OwnedKey> = Vec::new();
+        for r in &rows {
+            let (table, target) = (text(&r[0]), text(&r[2]));
+            if text(&r[5]) == "0" {
+                keys.push((
+                    "main".into(),
+                    table,
+                    ForeignKey {
+                        name: String::new(),
+                        columns: vec![],
+                        ref_schema: "main".into(),
+                        ref_table: target,
+                        ref_columns: vec![],
+                    },
+                ));
+            }
+            if let Some((_, _, k)) = keys.last_mut() {
+                k.columns.push(text(&r[3]));
+                k.ref_columns.extend(r[4].clone());
+            }
+        }
+        for (_, _, k) in &mut keys {
+            // SQLite foreign keys have no names.
+            k.name = format!("{} -> {}", k.columns.join(", "), k.ref_table);
+            if k.ref_columns.len() != k.columns.len() {
+                // `REFERENCES parent` with no column list means its primary key.
+                k.ref_columns = tables
+                    .iter()
+                    .find(|t| t.name.eq_ignore_ascii_case(&k.ref_table))
+                    .map(|t| {
+                        let pk = t.columns.iter().filter(|c| c.2);
+                        pk.map(|c| c.0.clone()).collect()
+                    })
+                    .unwrap_or_default();
+            }
+        }
+        Ok(Relations { tables, keys })
+    }
+
     pub async fn version(&self) -> Result<String, String> {
         let q = match self.engine() {
             Engine::Postgres => "SELECT current_setting('server_version')",
@@ -494,31 +766,10 @@ impl Pool {
             })
             .collect();
         let foreign_keys = self
-            .rows(
-                format!(
-                    "SELECT c.conname::text, \
-                       (SELECT json_agg(a.attname ORDER BY k.n)::text \
-                          FROM unnest(c.conkey) WITH ORDINALITY k(att, n) \
-                          JOIN pg_attribute a ON a.attrelid = c.conrelid AND a.attnum = k.att), \
-                       rn.nspname::text, rc.relname::text, \
-                       (SELECT json_agg(a.attname ORDER BY k.n)::text \
-                          FROM unnest(c.confkey) WITH ORDINALITY k(att, n) \
-                          JOIN pg_attribute a ON a.attrelid = c.confrelid AND a.attnum = k.att) \
-                     FROM pg_constraint c JOIN pg_class rc ON rc.oid = c.confrelid \
-                     JOIN pg_namespace rn ON rn.oid = rc.relnamespace \
-                     WHERE c.conrelid = {REL} AND c.contype = 'f' ORDER BY 1"
-                ),
-                names,
-            )
+            .rows(pg_foreign_keys(&format!("c.conrelid = {REL}")), names)
             .await?
             .iter()
-            .map(|r| ForeignKey {
-                name: text(&r[0]),
-                columns: json_list(&r[1]),
-                ref_schema: text(&r[2]),
-                ref_table: text(&r[3]),
-                ref_columns: json_list(&r[4]),
-            })
+            .map(|r| pg_foreign_key(r).2)
             .collect();
         let primary_key = indexes
             .iter()
@@ -589,25 +840,11 @@ impl Pool {
             .collect();
         let rows = self
             .rows(
-                "SELECT CAST(CONSTRAINT_NAME AS CHAR), CAST(COLUMN_NAME AS CHAR), \
-                   CAST(REFERENCED_TABLE_SCHEMA AS CHAR), CAST(REFERENCED_TABLE_NAME AS CHAR), \
-                   CAST(REFERENCED_COLUMN_NAME AS CHAR) \
-                 FROM information_schema.KEY_COLUMN_USAGE \
-                 WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? AND REFERENCED_TABLE_NAME IS NOT NULL \
-                 ORDER BY CONSTRAINT_NAME, ORDINAL_POSITION",
+                my_foreign_keys("TABLE_SCHEMA = ? AND TABLE_NAME = ?"),
                 names,
             )
             .await?;
-        let foreign_keys = groups(rows)
-            .into_iter()
-            .map(|(name, parts)| ForeignKey {
-                name,
-                columns: parts.iter().map(|r| text(&r[1])).collect(),
-                ref_schema: text(&parts[0][2]),
-                ref_table: text(&parts[0][3]),
-                ref_columns: parts.iter().map(|r| text(&r[4])).collect(),
-            })
-            .collect();
+        let foreign_keys = my_fold_keys(rows).into_iter().map(|k| k.2).collect();
         let primary_key = indexes
             .iter()
             .find(|i| i.primary)

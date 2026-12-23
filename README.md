@@ -293,6 +293,39 @@ one is set) can see it. It is shown on a loopback bind only; `--host-info`
 shows it on other binds and `--no-host-info` hides it always. With it hidden,
 the SQLite disk space is hidden too.
 
+### Graph
+
+![Graph of an orders table at depth 2: related tables on both sides, with the relations of one table highlighted](docs/screenshots/graph.png)
+
+**From one table.** The **Graph** tab puts a table in the centre with every
+table it references and every table that references it. **Depth** adds more
+levels, up to all of them. Click a table for its relations, for links to its
+data and structure, and to expand only that table or to move the centre to it.
+"+2" on a table means that two of its related tables are not in the drawing.
+
+**A whole schema.** The **Graph** link in the side panel and on the table list
+draws every table that has a relation; the rest is in a "No relations" list
+below. With more than 60 related tables, the twelve best connected are drawn
+and the others are collapsed into groups by the first word of their name. Click
+a group to open it, or draw everything. A table graph stops at the nearest 150
+tables. The page always says what it left out.
+
+**Depth and zoom are separate.** Depth decides which tables are there. Zoom
+only changes the view: wheel, drag, pinch, the buttons, or the arrow keys, `+`,
+`-` and `0` while the drawing has the focus.
+
+**Guessed links.** Many databases have no foreign key constraints. "Show
+guessed links" adds dashed lines from column names: `customer_id` leads to
+`customers.id` when exactly one table in the schema fits and the types match.
+Guesses are off by default, are marked as guesses, and are never counted as
+foreign keys.
+
+The address holds the table, the depth and everything that is expanded, so you
+can share or bookmark a graph. **Export SVG** saves the drawing, and the same
+relations are below it as a plain table. The page reads the database's catalog
+only, never rows. Other schemas show up as `schema.table` when a foreign key
+leads there. SQLite cannot reference other files, so there is one schema.
+
 ### Light and dark
 
 ![A MySQL table in dark mode](docs/screenshots/dark.png)
@@ -400,10 +433,12 @@ cargo test                    # unit tests
 ```
 
 The integration tests need throwaway databases. They create and drop their
-own tables (prefix `layers_t`, and `st_` for the Storage tests), so never point
-them at real data. The PostgreSQL Storage test also creates a role
-`layers_limited` and briefly revokes `SELECT` on `pg_stat_all_tables` from
-`PUBLIC` to check the permission messages:
+own tables (prefix `layers_t`, `st_` for the Storage tests and `gr_` for the
+Graph tests), so never point them at real data. The PostgreSQL Storage test
+also creates a role `layers_limited` and briefly revokes `SELECT` on
+`pg_stat_all_tables` from `PUBLIC` to check the permission messages. The Graph
+test does the same with a role `layers_graph_limited` in a database
+`layers_graph` of its own:
 
 ```sh
 docker run -d --name layers-test-pg -e POSTGRES_USER=tester -e POSTGRES_PASSWORD=testpw \
@@ -436,7 +471,7 @@ Planned, **not built yet**:
 - **Plugin system**: add pages, actions and column renderers without forking.
 - **AI-assisted SQL**: describe what you want, get a query to review, using a
   model and key you bring yourself.
-- **Charts and visualisation** of query results (storage charts are built).
+- **Charts and visualisation** of query results (storage charts and the relation graph are built).
 - Personalisation: themes and saved layouts.
 - CSV import, and export as SQL or JSON.
 - Editing several rows at once.
