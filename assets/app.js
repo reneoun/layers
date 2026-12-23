@@ -246,8 +246,102 @@ const layers = (() => {
     list.replaceChildren();
     draw(tree.flat ? names.map((name, item) => ({ name, item })) : tree.nodes, list);
     if (focused) $(`[data-group="${CSS.escape(focused)}"]`, list)?.focus();
+    drawPins();
   });
+
+  // ---- starred and recently visited ---------------------------------------------
+  // Kept in this browser only, per connection, database and schema: the same
+  // table name can exist in several schemas. The server keeps no state.
+
+  const PINS = { starred: 500, recent: 8 };
+  const pinScope = [place.conn, place.db, place.schema].join("|");
+  const pinKey = (what) => [what, pinScope].join("|");
+  /** A stored list of table names, cleaned up: old or broken data reads as empty. */
+  function pinned(what) {
+    const value = store.get(pinKey(what), []);
+    if (!Array.isArray(value)) return [];
+    return [...new Set(value.filter((n) => typeof n === "string" && n !== ""))].slice(0, PINS[what]);
+  }
+  const keepPins = (what, list) => store.set(pinKey(what), list.slice(0, PINS[what]));
+  const pinOpen = (what) => store.get(["pins-open", what].join("|"), true) !== false;
+
+  function pinSection(what, label, list, byName, extra) {
+    // Tables that are gone stay stored, in case they come back, but are not shown.
+    const shown = list.filter((n) => byName.has(n));
+    if (!shown.length) return null;
+    const visible = shown.filter((n) => matches(sideTree, n));
+    if (sideTree.query && !visible.length) return null;
+    const open = pinOpen(what) || sideTree.query !== "";
+    const items = el("ul", { hidden: !open });
+    for (const name of visible) {
+      const li = byName.get(name).cloneNode(true);
+      li.removeAttribute("data-name");
+      li.hidden = false;
+      li.dataset.pin = name;
+      items.append(li);
+    }
+    const count = sideTree.query ? `${visible.length}/${shown.length}` : String(shown.length);
+    return el("section", { class: "pins", "data-section": what, "aria-label": label },
+      el("div", { class: "pins-head" },
+        el("button", { type: "button", class: "pins-toggle", "aria-expanded": String(open), onclick: () => {
+          store.set(["pins-open", what].join("|"), !open);
+          drawPins();
+        } },
+          el("span", { class: "chevron", "aria-hidden": "true" }), el("span", {}, label), el("span", { class: "count" }, count)),
+        extra),
+      items);
+  }
+
+  function drawPins() {
+    const box = $("#side-pins");
+    if (!box) return;
+    const starred = pinned("starred");
+    const on = new Set(starred);
+    for (const b of $$("[data-star]")) {
+      b.setAttribute("aria-pressed", String(on.has(b.dataset.star)));
+      b.title = on.has(b.dataset.star) ? "Unstar" : "Star";
+    }
+    // Put the focus back where it was after the sections are rebuilt.
+    const active = document.activeElement;
+    const was = active && box.contains(active)
+      ? { section: active.closest("[data-section]")?.dataset.section, star: active.dataset.star, pin: active.closest("[data-pin]")?.dataset.pin, toggle: active.matches(".pins-toggle, .pins-clear") }
+      : null;
+    const byName = new Map(sideItems.map((li) => [li.dataset.name, li]));
+    const clear = el("button", { type: "button", class: "pins-clear", onclick: () => {
+      keepPins("recent", []);
+      drawPins();
+      $("#side-filter").focus();
+    } }, "Clear");
+    box.replaceChildren(...[
+      pinSection("starred", "Starred", starred, byName),
+      pinSection("recent", "Recently visited", pinned("recent"), byName, clear),
+    ].filter(Boolean));
+    if (!was) return;
+    const section = was.section && $(`[data-section="${was.section}"]`, box);
+    const target = (was.star && section && $(`[data-star="${CSS.escape(was.star)}"]`, section))
+      || (was.pin && !was.star && !was.toggle && section && $(`[data-pin="${CSS.escape(was.pin)}"] a`, section))
+      || (was.toggle && section && $(`.${active.className.split(" ")[0]}`, section))
+      || (section && $(".pins-toggle", section))
+      || (was.star && $(`#side-tables [data-star="${CSS.escape(was.star)}"]`))
+      || $("#side-filter");
+    target?.focus({ preventScroll: true });
+  }
+
+  document.addEventListener("click", (ev) => {
+    const b = ev.target.closest?.("[data-star]");
+    if (!b || !$("#side-pins")) return;
+    ev.preventDefault();
+    const name = b.dataset.star;
+    const list = pinned("starred");
+    keepPins("starred", list.includes(name) ? list.filter((n) => n !== name) : [...list, name]);
+    drawPins();
+  });
+
   if (sideTree) {
+    // Opening a table page puts it first in Recently visited.
+    if (place.table && $(`#side-tables li[data-name="${CSS.escape(place.table)}"]`)) {
+      keepPins("recent", [place.table, ...pinned("recent").filter((n) => n !== place.table)]);
+    }
     readSidebar($("#side-tables"));
     // Keep the list where it was between pages.
     const nav = $("nav.tables");

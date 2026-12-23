@@ -116,7 +116,19 @@ async fn browse_structure_and_data() {
         assert!(r.body.contains(&format!("data-name=\"{name}\"")), "{name}");
     }
     assert!(!r.body.contains("data-name=\"sqlite_"), "{}", r.body);
+    // Each table row has a star toggle and room for Starred and Recently visited.
+    assert!(r.body.contains(r#"<div id="side-pins">"#), "{}", r.body);
+    assert!(
+        r.body
+            .contains(r#"data-star="people" aria-pressed="false" aria-label="Star people""#)
+    );
     assert!(r.body.contains("orders_ai"), "triggers are listed");
+    let r = c.get(&format!("{BASE}/people/data")).await;
+    assert!(
+        r.body.contains(r#"class="star big" data-star="people""#),
+        "{}",
+        r.body
+    );
 
     // Structure: keys, types, indexes, foreign keys.
     let r = c.get(&format!("{BASE}/people")).await;

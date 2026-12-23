@@ -145,6 +145,10 @@ To update, run the install command again.
   filter. Ctrl+B (Cmd+B) hides it.
 - **Prefix tree**: `snake_case` tables are grouped by name. Switch to a flat
   list if you prefer.
+- **Starred and Recently visited**: star a table from its row in the side
+  panel or next to its title. Starred tables, then the last 8 tables you
+  opened, sit above the list. Both follow the table filter, fold away, and are
+  kept per connection, database and schema in this browser only.
 - **Table list** with row counts (estimated for large tables), sizes and bulk
   actions: analyze, vacuum or optimize, truncate, drop. Destructive ones name
   the tables and ask first.
@@ -328,6 +332,7 @@ Treat it like a database client with a web front end.
   warns when other users can read it).
 - The **SQL library** keeps the text of queries you run in the browser's local
   storage, including any values in them. Clear it on a shared computer.
+  Starred and recently visited table names are kept there too.
 - There is no TLS. If you expose layers beyond your machine, put it behind a
   reverse proxy with TLS and set a token.
 - The SQL editor runs whatever you type. "Read-only" is a safety
