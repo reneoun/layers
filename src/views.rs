@@ -7,6 +7,7 @@ use crate::config::{ConnConfig, Engine};
 use crate::db::{Cell, ResultSet, ScriptOutcome};
 use crate::images;
 use crate::sql::{Grid, Op};
+use crate::storage;
 use maud::{DOCTYPE, Html as Markup, html};
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 
@@ -32,6 +33,10 @@ pub fn schema_path(conn: &str, db: &str, schema: &str) -> String {
 }
 pub fn table_path(conn: &str, db: &str, schema: &str, table: &str) -> String {
     format!("{}/{}", schema_path(conn, db, schema), seg(table))
+}
+pub fn storage_path(conn: &str, db: &str, schema: Option<&str>) -> String {
+    let q = schema.map(|s| format!("?schema={}", seg(s)));
+    format!("/s/{}/{}{}", seg(conn), seg(db), q.unwrap_or_default())
 }
 pub fn sql_path(conn: &str, db: &str, schema: Option<&str>) -> String {
     let q = schema.map(|s| format!("?schema={}", seg(s)));
@@ -126,6 +131,13 @@ impl Here {
     }
     pub fn table_href(&self, schema: &str, table: &str) -> String {
         format!("{}/{}", self.schema_href(schema), seg(table))
+    }
+    fn storage_href(&self) -> String {
+        storage_path(
+            &self.id,
+            self.db.as_deref().unwrap_or_default(),
+            self.schema.as_deref().filter(|_| self.postgres()),
+        )
     }
     fn sql_href(&self) -> String {
         sql_path(
@@ -229,6 +241,7 @@ fn sidebar(f: &Frame) -> Markup {
                 nav.sidelinks aria-label="Schema" {
                     a href=(h.schema_href(schema)) { "All tables" }
                     a href=(h.sql_href()) { "SQL" }
+                    a href=(h.storage_href()) { "Storage" }
                 }
                 div.sidefilter {
                     input #side-filter type="search" placeholder="Filter tables" aria-label="Filter tables" autocomplete="off";
@@ -560,6 +573,7 @@ pub fn tables(f: &Frame, h: &Here, items: &[TableEntry], objects: &[ObjectGroup]
                 @for (label, sql) in create_templates(h.cfg.engine, schema) {
                     a.btn.ghost href=(h.sql_href()) data-sql=(sql) { "+ " (label) }
                 }
+                a.btn.ghost href=(h.storage_href()) { "Storage" }
             }
             @if items.is_empty() {
                 div.empty { strong { "No tables yet" } p { "Create one from the toolbar, or run your own SQL." } }
@@ -1234,6 +1248,333 @@ pub fn row_form(f: &Frame, h: &Here, r: &RowForm) -> Markup {
                     input type="hidden" name="row" value=(serde_json::to_string(r.keys).unwrap_or_default());
                     button.danger type="submit" { "Delete row" }
                 }
+            }
+        },
+    )
+}
+
+// ---- storage -------------------------------------------------------------------
+
+pub struct History {
+    pub series: Vec<crate::history::Point>,
+    pub ends: Option<crate::history::Ends>,
+}
+
+pub struct StoragePage {
+    pub volume: storage::Panel<storage::Volume>,
+    pub dbs: storage::Panel<Vec<(String, i64)>>,
+    pub free: storage::Free,
+    pub facts: Vec<storage::Fact>,
+    /// None when this connection has no history store (session connections).
+    pub history: Option<History>,
+    pub history_ready: bool,
+    pub sampling: Option<u64>,
+    pub host: Option<storage::Host>,
+    /// The schema the sidebar shows.
+    pub schema: String,
+}
+
+fn na<T>(p: &storage::Panel<T>) -> Markup {
+    html! {
+        @match p {
+            storage::Panel::Denied => p.na { "Not available (permission): the database user may not read this." }
+            storage::Panel::Missing(why) => p.na { "Not available: " (why) }
+            storage::Panel::Ready(_) => {}
+        }
+    }
+}
+
+fn tile(label: &str, value: String, note: Option<&str>) -> Markup {
+    html! {
+        div.tile {
+            span.label { (label) }
+            strong.value { (value) }
+            @if let Some(n) = note { span.note { (n) } }
+        }
+    }
+}
+
+fn rows_label(t: &storage::TableSize) -> Markup {
+    html! {
+        @match t.rows {
+            Some(n) if t.rows_exact => { (thousands(n.max(0) as u64)) }
+            Some(n) => { "≈ " (thousands(n.max(0) as u64)) " " span.muted.small { "estimated" } }
+            None => span.muted { "–" }
+        }
+    }
+}
+
+/// Ranked bars, one row per item, largest first; also the table view.
+fn ranked(
+    caption: &str,
+    name_head: &str,
+    rows: &[(String, Option<String>, i64, Markup)],
+    extra_head: Option<&str>,
+) -> Markup {
+    let max = rows.iter().map(|r| r.2).max().unwrap_or(0);
+    html! {
+        table.ranked {
+            caption.sr { (caption) }
+            thead { tr {
+                th scope="col" { (name_head) }
+                th.barcol scope="col" { span.sr { "Share of the largest" } }
+                th.num scope="col" { "Size" }
+                @if let Some(h) = extra_head { th.num scope="col" { (h) } }
+            } }
+            tbody {
+                @for (name, href, v, extra) in rows {
+                    tr {
+                        th scope="row" {
+                            @if let Some(href) = href { a href=(href) { (name) } } @else { (name) }
+                        }
+                        td.barcol { (crate::charts::bar(*v, max, &format!("{name}: {}", bytes(*v)))) }
+                        td.num { (bytes(*v)) }
+                        @if extra_head.is_some() { td.num { (extra) } }
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn storage(f: &Frame, h: &Here, p: &StoragePage) -> Markup {
+    let db = h.db.as_deref().unwrap_or_default();
+    let engine = h.cfg.engine;
+    let schema_for = |s: &str| {
+        if h.postgres() {
+            s.to_string()
+        } else {
+            db.to_string()
+        }
+    };
+    let table_href =
+        |s: &str, t: &str| format!("{}/data", table_path(&h.id, db, &schema_for(s), t));
+    let snapshot_form = html! {
+        @if p.history_ready {
+            form method="post" action=(format!("/s/{}/{}/snapshot", seg(&h.id), seg(db))) {
+                input type="hidden" name="_csrf" value=(f.csrf);
+                @if h.postgres() { input type="hidden" name="schema" value=(p.schema); }
+                button.ghost type="submit" { "Record a snapshot now" }
+            }
+        }
+    };
+    layout(
+        f,
+        html! {
+            div.titlebar {
+                h1 { "Storage" }
+                span.muted { (h.cfg.name) " · " (if engine == Engine::Sqlite { "main" } else { db }) }
+            }
+            div.storage {
+            // ---- volume now
+            section.panel aria-labelledby="st-volume" {
+                h2 #st-volume { "Volume now" }
+                @match &p.volume {
+                    storage::Panel::Ready(v) => {
+                        div.tiles {
+                            (tile(match engine { Engine::Postgres => "Database size", Engine::Mysql => "Schema size", Engine::Sqlite => "File size" }, bytes(v.total), None))
+                            (tile("Table data", bytes(v.data), None))
+                            (tile("Indexes", bytes(v.index), None))
+                            @if let Some(t) = v.toast { (tile("TOAST", bytes(t), Some("large values stored out of line"))) }
+                            (tile("Tables", thousands(v.tables.len() as u64), None))
+                        }
+                        @let other_label = match engine { Engine::Postgres => "Other (catalogs, free space map)", Engine::Sqlite => "Other (schema, free pages)", Engine::Mysql => "Other" };
+                        @let parts = [
+                            crate::charts::Part { label: "Table data", value: v.data, slot: 1 },
+                            crate::charts::Part { label: "Indexes", value: v.index, slot: 2 },
+                            crate::charts::Part { label: "TOAST", value: v.toast.unwrap_or(0), slot: 3 },
+                            crate::charts::Part { label: other_label, value: v.other, slot: 0 },
+                        ];
+                        (crate::charts::segmented(&parts, v.total, bytes))
+                        @if engine == Engine::Mysql {
+                            p.muted.small { "MySQL reports sizes per table (information_schema), so the schema size is their sum." }
+                        }
+                    }
+                    other => { (na(other)) }
+                }
+            }
+            @if let storage::Panel::Ready(v) = &p.volume {
+                section.panel aria-labelledby="st-top" {
+                    h2 #st-top { "Largest tables" }
+                    @if v.tables.is_empty() { p.muted { "No tables." } } @else {
+                        @let rows: Vec<_> = v.tables.iter().take(storage::TOP_TABLES).map(|t| {
+                            let name = if h.postgres() && Some(&t.schema) != h.schema.as_ref() { format!("{}.{}", t.schema, t.name) } else { t.name.clone() };
+                            (name, Some(table_href(&t.schema, &t.name)), t.total(), rows_label(t))
+                        }).collect();
+                        (ranked("Largest tables by size, with rows", "Table", &rows, Some("Rows")))
+                        @if v.tables.len() > storage::TOP_TABLES {
+                            p.muted.small { "The " (storage::TOP_TABLES) " largest of " (v.tables.len()) " tables. Sizes include indexes" @if h.postgres() { " and TOAST" } "." }
+                        }
+                    }
+                }
+                @if h.postgres() && v.groups.len() > 1 {
+                    section.panel aria-labelledby="st-schemas" {
+                        h2 #st-schemas { "Size per schema" }
+                        @let rows: Vec<_> = v.groups.iter().map(|(s, b)| (s.clone(), Some(storage_path(&h.id, db, Some(s))), *b, html!{})).collect();
+                        (ranked("Size per schema", "Schema", &rows, None))
+                    }
+                }
+            }
+            @if engine != Engine::Sqlite {
+                section.panel aria-labelledby="st-dbs" {
+                    h2 #st-dbs { (if h.postgres() { "Size per database" } else { "Size per schema (database)" }) }
+                    @match &p.dbs {
+                        storage::Panel::Ready(list) if list.is_empty() => { p.muted { "None visible." } }
+                        storage::Panel::Ready(list) => {
+                            @let rows: Vec<_> = list.iter().map(|(d, b)| (d.clone(), Some(storage_path(&h.id, d, None)), *b, html!{})).collect();
+                            (ranked("Size per database", "Database", &rows, None))
+                            @if h.postgres() { p.muted.small { "Databases this user may not connect to are left out." } }
+                        }
+                        other => { (na(other)) }
+                    }
+                }
+            }
+            // ---- growth
+            section.panel aria-labelledby="st-growth" {
+                h2 #st-growth { "Growth" }
+                @match &p.history {
+                    Some(hist) if hist.series.len() >= 2 => {
+                        @let pts: Vec<(i64, i64)> = hist.series.iter().map(|p| (p.at, p.total)).collect();
+                        @let tr = storage::trend(&pts);
+                        @let last = *pts.last().unwrap();
+                        @let span = last.0 - pts[0].0;
+                        @let horizon = span.min(90 * 86_400);
+                        @let proj = tr.map(|t| (last.0 + horizon, t.at((last.0 + horizon) as f64).max(0.0) as i64));
+                        div.chart-wide { (crate::charts::line(&pts, proj, "Total size over time", bytes)) }
+                        div.chart-narrow { (crate::charts::line_sized(340.0, &pts, proj, "Total size over time", bytes)) }
+                        p.small.muted {
+                            (pts.len()) " snapshots from " (crate::charts::datetime(pts[0].0)) " to " (crate::charts::datetime(last.0)) " UTC. "
+                            @let change = last.1 - pts[0].1;
+                            "Change: " (if change >= 0 { "+" } else { "−" }) (bytes(change.abs())) "."
+                        }
+                        @if let (Some(t), Some((pt, pv))) = (tr, proj) {
+                            p.small {
+                                strong { "Projection" } ": at the recent rate (" (if t.slope >= 0.0 { "+" } else { "−" }) (bytes((t.slope.abs() * 86_400.0) as i64)) " a day), about "
+                                (bytes(pv)) " on " (crate::charts::date(pt)) ". A straight line through the snapshots, not a forecast."
+                            }
+                        } @else {
+                            p.small.muted { "A projection appears once there are at least " (storage::PROJECTION_MIN_POINTS) " snapshots over 12 hours or more." }
+                        }
+                        details.tableview {
+                            summary { "Show as table" }
+                            table.grid { thead { tr { th { "Time (UTC)" } th.num { "Total size" } } }
+                                tbody { @for p in pts.iter().rev() { tr { td { (crate::charts::datetime(p.0)) } td.num { (bytes(p.1)) } } } } }
+                        }
+                        @if let Some(ends) = &hist.ends {
+                            @let g = storage::top_growth(&ends.first, &ends.last, 10);
+                            h3 { "Fastest growing tables" }
+                            @if g.is_empty() { p.muted { "No table grew between the first and the last snapshot." } } @else {
+                                @let max = g.iter().map(|g| g.change()).max().unwrap_or(0);
+                                table.ranked {
+                                    caption.sr { "Tables that grew most between the first and last snapshot" }
+                                    thead { tr { th scope="col" { "Table" } th.barcol scope="col" { span.sr { "Growth" } } th.num scope="col" { "Growth" } th.num scope="col" { "%" } th.num.opt scope="col" { "Now" } } }
+                                    tbody { @for x in &g {
+                                        @let name = if h.postgres() && Some(&x.schema) != h.schema.as_ref() { format!("{}.{}", x.schema, x.name) } else { x.name.clone() };
+                                        tr {
+                                            th scope="row" { a href=(table_href(&x.schema, &x.name)) { (name) } }
+                                            td.barcol { (crate::charts::bar(x.change(), max, &format!("{name}: +{}", bytes(x.change())))) }
+                                            td.num { "+" (bytes(x.change())) }
+                                            td.num { @match x.percent() { Some(pc) => { "+" (format!("{pc:.0}")) "%" } None => span.muted { "new" } } }
+                                            td.num.opt { (bytes(x.to)) }
+                                        }
+                                    } }
+                                }
+                            }
+                        }
+                        (snapshot_form)
+                    }
+                    Some(hist) => {
+                        div.empty {
+                            strong { @if hist.series.is_empty() { "No size history yet" } @else { "One snapshot so far" } }
+                            @if let Some(every) = p.sampling {
+                                p { "layers records a snapshot every " (storage::duration(every)) ". The chart appears after the second one." }
+                            } @else {
+                                p { "Databases do not keep their size history. Start layers with " code { "--history" } " (hourly) or "
+                                    code { "--history 6h" } " to record sizes on a timer, or record one now." }
+                            }
+                            p.muted.small { "Snapshots hold table names, sizes and estimated row counts, never row data. They are kept in a local file with mode 600." }
+                            (snapshot_form)
+                        }
+                    }
+                    None => {
+                        p.muted { @if h.id.starts_with('~') { "Size history is kept for connections in the config file only." } @else { "Size history is off: no history file could be found (set --history-file)." } }
+                    }
+                }
+            }
+            // ---- free space
+            section.panel aria-labelledby="st-free" {
+                h2 #st-free { "Free space" }
+                div.tiles {
+                    @match (p.free.reclaimable, p.free.file) {
+                        (Some(r), Some((size, page, free))) => {
+                            (tile("Reclaimable", bytes(r), Some(&format!("{} of {} pages free", thousands(free.max(0) as u64), thousands((size / page.max(1)).max(0) as u64)))))
+                            (tile("Page size", bytes(page), None))
+                        }
+                        (Some(r), None) => (tile("Reclaimable (estimate)", bytes(r), None)),
+                        (None, _) => (tile("Reclaimable", "–".into(), Some("not available"))),
+                    }
+                }
+                p.muted.small { (p.free.how) "." }
+                @match (engine, p.free.disk) {
+                    (Engine::Sqlite, Some((free, total))) => {
+                        div.meterrow {
+                            span { "Disk holding the file (this machine)" }
+                            (crate::charts::meter(total - free, total, &format!("{} free of {}", bytes(free as i64), bytes(total as i64))))
+                            span.num { (bytes(free as i64)) " free of " (bytes(total as i64)) }
+                        }
+                    }
+                    (Engine::Sqlite, None) => { p.muted.small { "Free disk space of the volume is shown when this machine's details are on." } }
+                    _ => {
+                        p { strong { "Server disk free: unknown." } " " (engine.label()) " does not report the server's free disk space over SQL without superuser file functions, which layers does not use." }
+                    }
+                }
+            }
+            // ---- database server
+            section.panel aria-labelledby="st-server" {
+                h2 #st-server { "Database server" }
+                dl.facts.wide {
+                    @for (label, v) in &p.facts {
+                        div { dt { (label) } dd {
+                            @match v {
+                                storage::Panel::Ready(text) => { (text) }
+                                storage::Panel::Denied => { span.na { "not available (permission)" } }
+                                storage::Panel::Missing(_) => { span.na { "not available" } }
+                            }
+                        } }
+                    }
+                }
+            }
+            // ---- this machine
+            @if let Some(m) = &p.host {
+                section.panel aria-labelledby="st-host" {
+                    h2 #st-host { "This machine" span.muted.small { " (where layers runs)" } }
+                    p.muted.small {
+                        @if engine == Engine::Sqlite { "The SQLite file is on this machine." }
+                        @else if storage::is_local_host(h.cfg.host()) { "The database host is local, so its data is probably on one of these disks. layers cannot confirm that." }
+                        @else { "The database runs on another host. These figures are not the database server's." }
+                    }
+                    dl.facts.wide {
+                        div { dt { "OS" } dd { (m.os) } }
+                        div { dt { "Kernel" } dd { (m.kernel) " (" (m.arch) ")" } }
+                        div { dt { "CPU" } dd { (m.cpus) " × " (m.cpu_model) } }
+                        div { dt { "Load" } dd { (format!("{:.2} · {:.2} · {:.2}", m.load.0, m.load.1, m.load.2)) span.muted.small { " (1, 5, 15 min)" } } }
+                        div { dt { "Uptime" } dd { (storage::duration(m.uptime)) } }
+                    }
+                    div.meterrow {
+                        span { "Memory" }
+                        (crate::charts::meter(m.memory_used, m.memory_total, &format!("{} used of {}", bytes(m.memory_used as i64), bytes(m.memory_total as i64))))
+                        span.num { (bytes(m.memory_used as i64)) " of " (bytes(m.memory_total as i64)) }
+                    }
+                    h3 { "Disks" }
+                    @for d in &m.disks {
+                        div.meterrow {
+                            span.mono title=(d.fs) { (d.mount) }
+                            (crate::charts::meter(d.total - d.free, d.total, &format!("{}: {} free of {}", d.mount, bytes(d.free as i64), bytes(d.total as i64))))
+                            span.num { (bytes(d.free as i64)) " free of " (bytes(d.total as i64)) }
+                        }
+                    }
+                }
+            }
             }
         },
     )

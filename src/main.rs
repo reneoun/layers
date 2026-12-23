@@ -23,6 +23,24 @@ struct Args {
     /// bind only localhost, 127.0.0.1 and ::1 are accepted by default.
     #[arg(long = "allow-host")]
     allow_host: Vec<String>,
+
+    /// Record database sizes on a timer for the Storage page's growth charts,
+    /// e.g. --history (hourly) or --history 6h. Read-only catalog queries only.
+    #[arg(long, env = "LAYERS_HISTORY", num_args = 0..=1, default_missing_value = "1h", value_name = "INTERVAL")]
+    history: Option<String>,
+
+    /// Where size history is kept (created with mode 600 on the first snapshot).
+    /// Default: ~/.local/share/layers/history.sqlite
+    #[arg(long, env = "LAYERS_HISTORY_FILE", value_name = "PATH")]
+    history_file: Option<PathBuf>,
+
+    /// Never show OS, CPU, memory and disks of this machine on the Storage page.
+    #[arg(long, env = "LAYERS_NO_HOST_INFO")]
+    no_host_info: bool,
+
+    /// Show this machine's details even when not bound to loopback.
+    #[arg(long, conflicts_with = "no_host_info")]
+    host_info: bool,
 }
 
 #[tokio::main]
@@ -71,7 +89,43 @@ async fn main() {
         eprintln!();
     }
 
-    let state = layers::AppState::new(connections, args.token.clone(), allowed_hosts);
+    let sample_every = match args.history.as_deref().map(layers::storage::parse_interval) {
+        None => None,
+        Some(Ok(secs)) => Some(secs),
+        Some(Err(e)) => {
+            eprintln!("error: --history: {e}");
+            std::process::exit(2);
+        }
+    };
+    let history = args
+        .history_file
+        .clone()
+        .or_else(layers::history::default_path)
+        .map(layers::history::Store::new);
+    if sample_every.is_some() && history.is_none() {
+        eprintln!("error: --history needs --history-file (no home folder found)");
+        std::process::exit(2);
+    }
+    let extras = layers::Extras {
+        history,
+        sample_every,
+        host_info: !args.no_host_info && (loopback || args.host_info),
+    };
+    let state =
+        layers::AppState::with_extras(connections, args.token.clone(), allowed_hosts, extras);
+    if let Some(every) = sample_every {
+        println!(
+            "recording database sizes every {} to {}",
+            layers::storage::duration(every),
+            state
+                .extras
+                .history
+                .as_ref()
+                .map(|h| h.path().display().to_string())
+                .unwrap_or_default()
+        );
+        layers::spawn_sampler(state.clone(), every);
+    }
     let n = state.connections.len();
     let app = layers::app(state);
 

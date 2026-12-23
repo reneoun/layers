@@ -164,6 +164,64 @@ impl Pool {
         })
     }
 
+    /// Run a catalog query in a read-only transaction that the server stops
+    /// after [`crate::storage::QUERY_TIMEOUT_MS`]. Every column must be text.
+    pub async fn catalog(&self, sql: &str, params: Vec<Cell>) -> Result<Rows, String> {
+        let ms = crate::storage::QUERY_TIMEOUT_MS;
+        macro_rules! fetch {
+            ($tx:expr) => {{
+                let mut q = sqlx::query(AssertSqlSafe(sql.to_string()));
+                for v in params {
+                    q = q.bind(v);
+                }
+                q.fetch_all(&mut *$tx).await.map_err(err)
+            }};
+        }
+        match self {
+            Pool::Pg(p) => {
+                let mut tx = p.begin_with("BEGIN READ ONLY").await.map_err(err)?;
+                sqlx::query(AssertSqlSafe(format!("SET LOCAL statement_timeout = {ms}")))
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(err)?;
+                let rows = fetch!(tx);
+                let _ = tx.rollback().await;
+                Ok(rows?.iter().map(|r| row_cells!(r)).collect())
+            }
+            Pool::My(p) => {
+                let mut c = p.acquire().await.map_err(err)?;
+                // Fresh table statistics instead of a cache up to a day old, and a
+                // time limit for SELECTs. Servers without these variables (MariaDB)
+                // ignore the failure. Both are put back before the connection is reused.
+                let _ = sqlx::raw_sql("SET SESSION information_schema_stats_expiry = 0")
+                    .execute(&mut *c)
+                    .await;
+                let _ = sqlx::raw_sql(AssertSqlSafe(format!(
+                    "SET SESSION max_execution_time = {ms}"
+                )))
+                .execute(&mut *c)
+                .await;
+                let rows = async {
+                    sqlx::raw_sql("START TRANSACTION READ ONLY")
+                        .execute(&mut *c)
+                        .await
+                        .map_err(err)?;
+                    let rows = fetch!(c);
+                    let _ = sqlx::raw_sql("ROLLBACK").execute(&mut *c).await;
+                    rows
+                }
+                .await;
+                let _ = sqlx::raw_sql(
+                    "SET SESSION information_schema_stats_expiry = DEFAULT, max_execution_time = DEFAULT",
+                )
+                .execute(&mut *c)
+                .await;
+                Ok(rows?.iter().map(|r| row_cells!(r)).collect())
+            }
+            Pool::Lite(..) => self.rows(sql, params).await,
+        }
+    }
+
     /// Run one write in a transaction. Commits only when the number of affected
     /// rows is within `min..=max`; otherwise rolls back and reports an error.
     pub async fn write(

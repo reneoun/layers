@@ -7,6 +7,7 @@ use crate::db::{Cell, Pool, Scope, ScriptOutcome};
 use crate::parse;
 use crate::session::{Session, Sid, eq_secret, random_token, set_cookie_header};
 use crate::sql::{self, Cond, Grid, Op};
+use crate::storage;
 use crate::views::{self, Field, Frame, Here, RowForm, TableGrid, Workbench};
 use axum::body::{Body, Bytes};
 use axum::extract::{Extension, Path, RawQuery, State};
@@ -165,25 +166,8 @@ impl Ctx {
         })
     }
 
-    /// Pool for a database. PostgreSQL needs one pool per database; MySQL
-    /// shares one pool per server and qualifies names instead.
     fn pool(&self, t: &Target, db: Option<&str>) -> Pool {
-        let db = match t.cfg.engine {
-            Engine::Postgres => Some(
-                db.map(str::to_string)
-                    .or_else(|| t.cfg.database.clone())
-                    .unwrap_or_else(|| "postgres".into()),
-            ),
-            Engine::Mysql => t.cfg.database.clone(),
-            // One file, one database.
-            Engine::Sqlite => None,
-        };
-        let key = format!("{}\u{0}{}", t.pool_key, db.as_deref().unwrap_or(""));
-        let mut pools = self.state.pools.lock().unwrap();
-        pools
-            .entry(key)
-            .or_insert_with(|| Pool::new(&t.cfg, db.as_deref()))
-            .clone()
+        self.state.pool(&t.pool_key, &t.cfg, db)
     }
 
     /// Load what the sidebar shows for this place.
@@ -1472,6 +1456,133 @@ pub async fn sql_export(
     }
     let scope = t.scope(&db, form.get("schema"), true);
     stream_csv("query", ctx.pool(&t, Some(&db)), scope, typed, vec![])
+}
+
+// ---- storage ----------------------------------------------------------------
+
+/// Sizes, growth, free space and server facts for one database.
+pub async fn storage(
+    State(state): St,
+    Extension(sid): Ext,
+    Path((conn, db)): Path<(String, String)>,
+    RawQuery(raw): RawQuery,
+) -> Response {
+    let ctx = Ctx::new(state.clone(), sid);
+    let t = tri!(ctx.target(&conn));
+    let q = query(raw);
+    let schema = match t.cfg.engine {
+        Engine::Postgres => q.get("schema").unwrap_or("public").to_string(),
+        Engine::Mysql => db.clone(),
+        Engine::Sqlite => "main".into(),
+    };
+    let here = tri!(ctx.here(&t, Some(&db), Some(&schema), None).await);
+    let pool = ctx.pool(&t, Some(&db));
+    let engine = t.cfg.engine;
+    let saved = !t.id.starts_with('~');
+    let show_host = state.extras.host_info;
+    let path = t.cfg.path.clone();
+
+    let volume = async {
+        let tables = pool.table_sizes(&db, path.as_deref()).await?;
+        let total = pool.database_size(&db).await?;
+        Ok::<_, String>(storage::Volume::from_tables(
+            tables,
+            total,
+            engine == Engine::Postgres,
+        ))
+    };
+    let dbs = async {
+        match engine {
+            Engine::Sqlite => storage::Panel::Missing("one file holds one database".into()),
+            _ => storage::Panel::from_result(pool.database_sizes().await),
+        }
+    };
+    let pages = async {
+        match engine {
+            Engine::Sqlite => pool.sqlite_pages().await.ok(),
+            _ => None,
+        }
+    };
+    let history = async {
+        match (&state.extras.history, saved) {
+            (Some(store), true) => {
+                let series = store.series(&t.cfg.name, &db).await;
+                let ends = store.ends(&t.cfg.name, &db).await;
+                Some((series, ends))
+            }
+            _ => None,
+        }
+    };
+    let host = async {
+        if !show_host {
+            return (None, None);
+        }
+        let p = path.clone();
+        tokio::task::spawn_blocking(move || {
+            (
+                Some(storage::host()),
+                p.as_deref().and_then(storage::disk_of),
+            )
+        })
+        .await
+        .unwrap_or((None, None))
+    };
+    let (volume, dbs, pages, facts, history, (host, file_disk)) =
+        tokio::join!(volume, dbs, pages, pool.server_facts(&t.cfg), history, host);
+    let volume = storage::Panel::from_result(volume);
+    let free = storage::free_space(engine, volume.ready(), pages, file_disk);
+    let history = history.map(|(series, ends)| views::History {
+        series: series.unwrap_or_default(),
+        ends: ends.ok().flatten(),
+    });
+    let f = ctx.frame("Storage", Some(here.clone()));
+    html(views::storage(
+        &f,
+        &here,
+        &views::StoragePage {
+            volume,
+            dbs,
+            free,
+            facts,
+            history,
+            history_ready: state.extras.history.is_some() && saved,
+            sampling: state.extras.sample_every,
+            host,
+            schema,
+        },
+    ))
+    .into_response()
+}
+
+/// Record one size snapshot now. Reads the catalog; writes only the history file.
+pub async fn snapshot(
+    State(state): St,
+    Extension(sid): Ext,
+    Path((conn, db)): Path<(String, String)>,
+    body: Bytes,
+) -> Response {
+    let ctx = Ctx::new(state.clone(), sid);
+    let form = Form::parse(&body);
+    tri!(ctx.check_csrf(&form));
+    let t = tri!(ctx.target(&conn));
+    let back = views::storage_path(
+        &t.id,
+        &db,
+        form.get("schema")
+            .filter(|_| t.cfg.engine == Engine::Postgres),
+    );
+    if t.id.starts_with('~') {
+        ctx.flash(
+            false,
+            "Size history is kept for connections in the config file only.",
+        );
+    } else {
+        match crate::record_snapshot(&state, &t.cfg, &db).await {
+            Ok(()) => ctx.flash(true, "Snapshot recorded."),
+            Err(e) => ctx.flash(false, format!("No snapshot: {e}")),
+        }
+    }
+    Redirect::to(&back).into_response()
 }
 
 #[cfg(test)]
